@@ -14,16 +14,17 @@
  *   baton theme …          list | set <name>
  *   baton trust            review + allow this project's commands/plugins (--revoke to undo)
  *   baton history          past runs of this project (resume them from the TUI: ctrl+r)
- *   baton web [--lan]      web view for your phone: follow the run, approve, send tasks (QR code)
+ *   baton web [--lan]      Baton in your browser, no TUI (also `baton --web`; ctrl+c stops everything) · --no-open · ui.start = "web"
  *   baton web --share      a read-only link to watch the run (--expires 2h, --name "Sam", --max-viewers 5)
  *   baton mcp              Baton as an MCP server (stdio) for other agents and apps
+ *   baton acp              Baton as an ACP agent (stdio) for editors (Zed, …)
  *   baton export <run>     a run as Markdown (--format html for a shareable page, jsonl for raw events; secrets redacted unless --no-redact)
  *   baton daemon           run the daemon in the foreground (normally started automatically)
  */
-import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs"
-import { homedir, tmpdir, totalmem } from "node:os"
-import { basename, join, resolve } from "node:path"
-import { gcWorktrees, listDaemons, runDaemonProcess, socketPathFor, startDaemon, worktreeRoot } from "@batonsh/daemon"
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join, resolve } from "node:path"
+import { type DoctorItem, doctorReport, listDaemons, runDaemonProcess, socketPathFor, startDaemon } from "@batonsh/daemon"
 import {
   addNote,
   attentionItems,
@@ -41,21 +42,25 @@ import {
   knownUpdate,
   loadConfig,
   loadRoles,
+  loginCommand,
   notesPath,
   projectPaths,
   readNotes,
   revokeTrust,
   setFeature,
+  trustDisplayValue,
   trustEntries,
   updateCommand,
 } from "@batonsh/kernel"
-import { availableMemory, BATON_VERSION, CONTROL_PROTOCOL_VERSION, ControlErrorCode, REQUIRED_PARAMS } from "@batonsh/protocol"
-import { BatonClient, connect, daemonListening, discoverSocket, waitForDaemonGone } from "@batonsh/sdk"
+import { BATON_VERSION, CONTROL_PROTOCOL_VERSION, ControlErrorCode, REQUIRED_PARAMS } from "@batonsh/protocol"
+import { BatonClient, connect, daemonListening, discoverSocket, stopDaemon, waitForDaemonGone } from "@batonsh/sdk"
 import { listThemes, loadTheme } from "@batonsh/themes"
+import { cmdClean } from "./clean.ts"
 import { lastRun, runLabel, runToContinue } from "./continue.ts"
-import { memoryCheck, strayHomeBaton } from "./doctor.ts"
+import { sessionDaemonArgv } from "./daemon-command.ts"
 import { runHeadless } from "./headless.ts"
 import { ask, detectAgents, initProject, isInitialized } from "./init.ts"
+import { cmdMcpServers, MCP_SUBCOMMANDS } from "./mcp-servers.ts"
 import { askWorkers, defaultMoveTarget, requestMove, type WorkerChoice, waitDaemonGone } from "./move.ts"
 import { cmdSkillsSub, SKILLS_USAGE, skillsList } from "./skills.ts"
 import { c } from "./style.ts"
@@ -63,6 +68,7 @@ import { exeName, installDir, isCompiled, rollback, swapInstall } from "./swap.t
 import { cmdTeam } from "./team.ts"
 import { update } from "./update.ts"
 import { buildFromSource, findSource, restartDaemons, startInstalledDaemon } from "./update-local.ts"
+import { hasTui, openBrowser, shouldOpenBrowser, startsInWeb } from "./web-mode.ts"
 
 const c_ = c
 
@@ -136,6 +142,14 @@ function selfCommand(): string[] {
   return compiled ? [process.execPath] : [process.execPath, main]
 }
 
+/**
+ * The daemon for a person's session (TUI, `baton web`): it stops itself when that session ends
+ * without a goodbye (closed window, killed TUI). `baton daemon` / `baton run` start it without.
+ */
+function sessionDaemonCommand(root: string): string[] {
+  return sessionDaemonArgv(selfCommand(), root)
+}
+
 function overridesFrom(flags: Args["flags"]): Record<string, unknown> {
   const o: Record<string, unknown> = {}
   const ui: Record<string, unknown> = {}
@@ -192,7 +206,7 @@ async function startTui(client: BatonClient, root: string, flags: Args["flags"],
       await waitDaemonGone(root)
       root = res.moved
       process.chdir(root)
-      client = await connect({ cwd: root, daemonCommand: (r) => [...selfCommand(), "daemon", "--root", r], clientName: "tui", user: defaultUser() })
+      client = await connect({ cwd: root, daemonCommand: sessionDaemonCommand, clientName: "tui", user: defaultUser() })
       config = await tuiConfig(client, root, flags)
       notice = `moved to ${root}`
       continue
@@ -219,14 +233,32 @@ async function startTui(client: BatonClient, root: string, flags: Args["flags"],
         process.exit(await p.exited)
       }
       // from source: reconnect in this process (the new daemon resumes the run itself)
-      client = await connect({ cwd: root, daemonCommand: (r) => [...selfCommand(), "daemon", "--root", r], clientName: "tui", user: defaultUser() })
+      client = await connect({ cwd: root, daemonCommand: sessionDaemonCommand, clientName: "tui", user: defaultUser() })
       notice = said
       continue
     }
-    if (res.shutdown) await client.shutdown().catch(() => {})
+    // closing Baton stops everything: wait until the daemon and every agent process are gone (a daemon
+    // that is slow to stop is killed with its whole process tree)
+    if (res.shutdown) await stopSession(root, client)
     break
   }
   client.close()
+}
+
+/** Stop the project's daemon and wait until it and its agents are gone; say so when it had to be killed. */
+async function stopSession(root: string, client: BatonClient) {
+  say(c.dim("stopping the team…"))
+  const r = await stopDaemon(root, client)
+  client.close()
+  if (r.forced)
+    say(c.yellow(r.stopped ? "the daemon did not stop in time: it and everything it started were killed" : "the daemon could not be stopped: run `baton stop`"))
+}
+
+/** Write a line to the terminal; it may be gone (closed window), which is not an error. */
+function say(line: string) {
+  try {
+    console.log(line)
+  } catch {}
 }
 
 /** The install dir, or this binary's folder when it can't be told. */
@@ -252,12 +284,18 @@ async function cmdReplay(args: Args) {
 
 async function cmdStart(args: Args) {
   const root = resolve(typeof args.flags.root === "string" ? args.flags.root : findProjectRoot(process.cwd()))
+  // `baton --web`, or ui.start = "web": the web view is the interface, no TUI
+  if (startsInWeb(args.flags, loadConfig({ projectRoot: root, overrides: overridesFrom(args.flags) }).config.ui.start)) return runWebMode(args)
   if (!isInitialized(root)) {
     await initProject({ root, yes: !!args.flags.yes })
   }
+  // the TUI module takes as long to load as a daemon takes to start: load it meanwhile (startTui's
+  // import then finds it loaded)
+  void import("@batonsh/tui").catch(() => {})
   const upgraded = await upgradeDaemon(root, !!args.flags.yes)
+  // (before connect: compacting needs the log to itself, and connect may start a daemon on it)
   await compactLog(root)
-  const client = await connect({ cwd: root, daemonCommand: (r) => [...selfCommand(), "daemon", "--root", r], clientName: "tui", user: defaultUser() })
+  const client = await connect({ cwd: root, daemonCommand: sessionDaemonCommand, clientName: "tui", user: defaultUser() })
   await applyAutonomyFlag(client, args.flags)
   // --continue: the last run · --resume <run>: that one · --resume alone: pick from the list
   // (after an upgrade restart, the run that was just stopped)
@@ -410,10 +448,11 @@ async function cmdDaemon(args: Args) {
     await runDaemonProcess(root, {
       overrides: overridesFrom(args.flags),
       demo: !!args.flags.demo,
+      sessionBound: !!args.flags.session,
       // baton move / /move: the session continues in `to` (clients that reconnect find it running)
       onMoved: (to) => {
         log(`session moved to ${to}: starting the daemon there`)
-        Bun.spawn([...selfCommand(), "daemon", "--root", to], {
+        Bun.spawn([...selfCommand(), "daemon", "--root", to, ...(args.flags.session ? ["--session"] : [])], {
           windowsHide: true,
           cwd: to,
           stdio: ["ignore", "ignore", "ignore"],
@@ -477,34 +516,6 @@ async function cmdGithub(args: Args) {
   throw new Error("usage: baton github init [--force] [--secret anthropic|openai|both] [--follow-reviews] [--ref owner/repo@ref]  ·  baton github action")
 }
 
-/** A Nerd Font file in the usual font folders (or fc-list), by name. */
-function nerdFontInstalled(): string | undefined {
-  const dirs = [
-    join(homedir(), "Library", "Fonts"),
-    "/Library/Fonts",
-    join(homedir(), ".local", "share", "fonts"),
-    join(homedir(), ".fonts"),
-    "/usr/share/fonts",
-  ]
-  for (const dir of dirs) {
-    try {
-      const hit = readdirSync(dir, { recursive: true })
-        .map(String)
-        .find((f) => /nerd ?font|NerdFont|\bNF\b|-NF[-.]/i.test(f))
-      if (hit) return basename(hit).replace(/\.(ttf|otf|ttc)$/i, "")
-    } catch {}
-  }
-  if (Bun.which("fc-list")) {
-    const r = Bun.spawnSync(["fc-list", ":", "family"], { windowsHide: true, stdout: "pipe", stderr: "ignore" })
-    const hit = r.stdout
-      .toString()
-      .split("\n")
-      .find((l) => /nerd font/i.test(l))
-    if (hit) return hit.split(",")[0]
-  }
-  return undefined
-}
-
 /** `baton protocol`: the control protocol as data (methods, required params, error codes) for SDK authors. */
 function cmdProtocol() {
   console.log(
@@ -524,114 +535,41 @@ function cmdProtocol() {
   )
 }
 
-/** tmux options Baton relies on: [ok?, message]. */
-function tmuxChecks(): [boolean, string][] {
-  const opt = (name: string) => {
-    const p = Bun.spawnSync(["tmux", "show-options", "-gv", name], { windowsHide: true, stdout: "pipe", stderr: "ignore" })
-    return p.exitCode === 0 ? p.stdout.toString().trim() : undefined
-  }
-  const out: [boolean, string][] = []
-  const ext = opt("extended-keys")
-  out.push(
-    ext === "on" || ext === "always"
-      ? [true, "tmux: extended-keys on (shift+tab, ctrl+ combinations reach Baton)"]
-      : [false, "tmux: `set -g extended-keys on` and `set -as terminal-features 'xterm*:extkeys'` so shift+tab and ctrl+keys work"],
-  )
-  const pass = opt("allow-passthrough")
-  out.push(
-    pass === "on" || pass === "all"
-      ? [true, "tmux: allow-passthrough on (notifications, logos)"]
-      : [false, "tmux: `set -g allow-passthrough on` for desktop notifications and logos"],
-  )
-  const clip = opt("set-clipboard")
-  if (clip === "off") out.push([false, "tmux: `set -g set-clipboard on` so copying from Baton reaches your clipboard"])
-  const focus = opt("focus-events")
-  if (focus === "off") out.push([false, "tmux: `set -g focus-events on` so Baton knows when to notify you"])
-  return out
-}
-
 async function cmdDoctor() {
   const root = findProjectRoot(process.cwd())
-  const ok = (s: string) => console.log(`  ${c.green("✓")} ${s}`)
-  const warn = (s: string) => console.log(`  ${c.yellow("!")} ${s}`)
-  const bad = (s: string) => console.log(`  ${c.red("✗")} ${s}`)
-  console.log(c.bold(`baton ${VERSION} doctor`))
-  console.log(c.dim(`  project ${root}`))
-  console.log(c.bold("\nRuntime"))
-  ok(`bun ${Bun.version} · ${process.platform}/${process.arch}`)
-  console.log(c.bold("\nTerminal"))
-  const term = process.env.TERM_PROGRAM ?? process.env.TERM ?? "unknown"
-  ok(`${term}${process.env.TERM_PROGRAM_VERSION ? ` ${process.env.TERM_PROGRAM_VERSION}` : ""} · TERM=${process.env.TERM ?? "?"}`)
-  if (process.env.COLORTERM === "truecolor" || process.env.COLORTERM === "24bit") ok("truecolor")
-  else warn("COLORTERM is not truecolor — colors may be approximated (export COLORTERM=truecolor)")
-  if (process.env.TMUX) for (const [good, msg] of tmuxChecks()) (good ? ok : warn)(msg)
-  if (process.env.WT_SESSION) ok("Windows Terminal (truecolor, good key support)")
-  if (process.platform === "win32" && !Bun.which("git"))
-    bad("git is not on PATH — install Git for Windows (https://git-scm.com/download/win); Baton needs it for worktrees")
-  else if (process.platform === "win32" && !Bun.which("bash"))
-    warn("no bash found — the Baton agent's commands will run in PowerShell (Git for Windows adds bash)")
-  if (process.env.TERM_PROGRAM === "Apple_Terminal") warn("Terminal.app has no truecolor or inline images — iTerm2, Ghostty, WezTerm or Kitty look much better")
-  if (/kitty|ghostty|wezterm|iterm|konsole|warp/i.test(term)) ok("likely supports inline images (logos)")
-  else warn("terminal may not support Kitty/Sixel images — logos fall back to glyphs (ui.icons)")
-  const nerd = nerdFontInstalled()
-  if (nerd) ok(`Nerd Font installed (${nerd}) — if your terminal uses it, try ui.icons = "nerd" and status_style = "powerline"`)
-  else warn("no Nerd Font found — the powerline status bar and nerd icons need one (https://www.nerdfonts.com)")
-  console.log(c.bold("\nAgents"))
-  for (const a of await detectAgents()) {
-    if (!a.installed) {
-      console.log(`  ${c.dim(`○ ${a.id}`)}`)
-      continue
-    }
-    const auth =
-      a.auth === "ok"
-        ? c.green(`logged in${a.authMethod ? ` · ${a.authMethod}` : ""}`)
-        : a.auth === "missing"
-          ? c.red(`not logged in${a.authHint ? ` — ${a.authHint}` : ""}`)
-          : c.yellow("auth unknown")
-    console.log(`  ${c.green("●")} ${a.id.padEnd(14)} ${c.dim(`v${a.version ?? "?"} · ${a.protocols.join(", ")}`)}  ${auth}`)
-  }
-  console.log(c.bold("\nConfig"))
-  const loaded = loadConfig({ projectRoot: root })
-  for (const l of loaded.layers) ok(`${l.name}${l.path ? ` ${c.dim(l.path)}` : ""}`)
-  if (!isInitialized(root)) warn("project not set up yet — run `baton` or `baton init`")
-  for (const e of loaded.errors) bad(e)
-  if (loaded.untrusted.length)
-    warn(`${loaded.untrusted.length} project setting(s) held back until trusted: ${loaded.untrusted.map((e) => e.path).join(", ")} — run \`baton trust\``)
-  const show = (x: { level: "ok" | "warn" | "bad"; text: string }) => (x.level === "ok" ? ok : x.level === "warn" ? warn : bad)(x.text)
-  const stray = strayHomeBaton({ cwd: process.cwd(), home: homedir(), configDir: configDir() })
-  if (stray) show(stray)
-  console.log(c.bold("\nMemory"))
-  show(memoryCheck(availableMemory(), totalmem(), loaded.config.resources.min_free_gib))
-  console.log(c.bold("\nDaemon"))
+  // the daemon line is this machine's socket: the app's own /doctor says "this session" instead
+  let daemon: DoctorItem
   const sock = discoverSocket(root)
   if (daemonListening(sock, root)) {
     try {
       const cl = await BatonClient.open(sock, "doctor")
       const snap = await cl.call("state.snapshot", {})
-      ok(`running · pid ${cl.daemonPid} · ${snap.agents.filter((a) => a.status !== "exited").length} agents`)
+      daemon = { level: "ok", text: `running · pid ${cl.daemonPid} · ${snap.agents.filter((a) => a.status !== "exited").length} agents` }
       cl.close()
     } catch {
-      warn(`stale socket at ${sock}`)
+      daemon = { level: "warn", text: `stale socket at ${sock}` }
     }
-  } else ok("not running (starts automatically)")
+  } else daemon = { level: "ok", text: "not running (starts automatically)" }
+  const report = await doctorReport({ root, cwd: process.cwd(), version: VERSION, daemon })
+  const mark = (i: DoctorItem) =>
+    i.level === "ok" ? c.green(i.mark ?? "✓") : i.level === "warn" ? c.yellow(i.mark ?? "!") : i.level === "bad" ? c.red(i.mark ?? "✗") : c.dim(i.mark ?? "○")
+  console.log(c.bold(report.title))
+  console.log(c.dim(`  project ${report.project}`))
+  for (const s of report.sections) {
+    if (!s.items.length) continue
+    console.log(c.bold(`\n${s.title}`))
+    for (const i of s.items) console.log(`  ${mark(i)} ${i.level === "dim" ? c.dim(i.text) : i.text}`)
+  }
 }
 
 async function cmdAgents() {
   for (const a of await detectAgents()) {
     const status = a.installed ? c.green("●") : c.dim("○")
     const detail = a.installed
-      ? `${c.dim(`v${a.version ?? "?"}`)} ${a.auth === "ok" ? c.green(`logged in${a.authMethod ? ` · ${a.authMethod}` : ""}`) : a.auth === "missing" ? c.red("not logged in") : c.dim("auth ?")}`
+      ? `${c.dim(`v${a.version ?? "?"}`)} ${a.auth === "ok" ? c.green(`logged in${a.authMethod ? ` · ${a.authMethod}` : ""}`) : a.auth === "missing" ? c.yellow("not logged in") : c.dim("auth ?")}`
       : c.dim("not installed")
     console.log(`${status} ${a.id.padEnd(14)} ${a.displayName.padEnd(18)} ${detail}`)
   }
-}
-
-/** The agent's own sign-in command: from detect, else the command named in its hint ("run `cursor-agent login`"). */
-function loginCommand(a: { login?: string[]; authHint?: string; path?: string }): string[] | undefined {
-  if (a.login?.length) return a.login
-  const m = /`([^`]+)`/.exec(a.authHint ?? "")
-  if (!m || /^baton\b/.test(m[1]!)) return undefined
-  return m[1]!.split(/\s+/)
 }
 
 /**
@@ -832,7 +770,7 @@ async function cmdLogin(args: Args) {
     console.log(c.bold("Sign in to an agent") + c.dim(" — each runs its own login; Baton never sees your credentials\n"))
     for (const [i, a] of choices.entries())
       console.log(
-        `  ${c.bold(String(i + 1))}  ${a.id.padEnd(14)} ${a.auth === "ok" ? c.green(`logged in${a.authMethod ? ` · ${a.authMethod}` : ""}`) : a.auth === "missing" ? c.red("not logged in") : c.dim("unknown")}`,
+        `  ${c.bold(String(i + 1))}  ${a.id.padEnd(14)} ${a.auth === "ok" ? c.green(`logged in${a.authMethod ? ` · ${a.authMethod}` : ""}`) : a.auth === "missing" ? c.yellow("not logged in") : c.dim("unknown")}`,
       )
     if (!process.stdin.isTTY) return
     process.stdout.write("\nwhich one? ")
@@ -911,7 +849,7 @@ async function cmdMove(args: Args) {
     throw new Error(r.error ?? "could not move")
   }
   await waitDaemonGone(root)
-  const next = await connect({ cwd: to, daemonCommand: (d) => [...selfCommand(), "daemon", "--root", d], clientName: "cli" })
+  const next = await connect({ cwd: to, daemonCommand: sessionDaemonCommand, clientName: "cli" })
   next.close()
   console.log(
     `${c.green("✓")} moved the session to ${c.bold(to)}${r.workers?.length ? c.dim(` (workers ${workers === "merge" ? "merged and " : ""}stopped)`) : ""}`,
@@ -1002,7 +940,7 @@ async function cmdTrust(args: Args) {
   if (untrusted.length === 0) return console.log(c.green("nothing to trust — every project setting already applies"))
   console.log(`${c.bold("This project's config wants to")} ${c.dim(root)}`)
   for (const e of untrusted) {
-    const v = typeof e.value === "string" ? e.value : JSON.stringify(e.value)
+    const v = trustDisplayValue(e)
     console.log(`  ${c.yellow("•")} ${e.path.padEnd(28)} ${v.length > 90 ? `${v.slice(0, 89)}…` : v}`)
   }
   console.log(c.dim("These run commands, load code or widen agent permissions. Only trust repositories you'd run `make` in."))
@@ -1024,6 +962,12 @@ async function daemonClient(): Promise<BatonClient> {
 /** `baton mcp`: Baton as an MCP server on stdio. Nothing but protocol may reach stdout. */
 async function cmdMcp(args: Args) {
   const root = resolve(typeof args.flags.root === "string" ? args.flags.root : findProjectRoot(process.cwd()))
+  // `baton mcp add|list|remove|enable|disable|auth`: your servers for the agents. Bare `baton mcp` (below) stays Baton as an MCP server.
+  if (MCP_SUBCOMMANDS.has(args._[0] ?? "")) {
+    // the `mcp` right before the subcommand (a flag value like `--root mcp` can't be mistaken for it)
+    const at = process.argv.findIndex((a, i) => a === "mcp" && process.argv[i + 1] === args._[0])
+    return cmdMcpServers(root, process.argv.slice((at >= 0 ? at : process.argv.indexOf("mcp")) + 1))
+  }
   console.log = console.error
   if (!isInitialized(root)) {
     // an editor may start `baton mcp` outside any project: never set Baton up in a random folder
@@ -1068,6 +1012,8 @@ async function cmdA2A(args: Args) {
 }
 
 async function cmdWeb(args: Args) {
+  // plain `baton web` is Baton with the web view as its interface; the flags below manage a running one
+  if (!args.flags.stop && !args.flags.share && !args.flags.devices && args.flags.revoke === undefined) return runWebMode(args)
   const cl = await daemonClient()
   if (args.flags.stop) {
     await cl.call("remote.stop", {})
@@ -1121,70 +1067,132 @@ async function cmdWeb(args: Args) {
     cl.close()
     return console.log(r.ok ? `signed out (${r.revoked})` : `nothing to revoke for "${what}" (baton web --devices lists them)`)
   }
-  const r = await cl.call("remote.start", {
+  const r = await startWebView(cl, args)
+  cl.close()
+  printWebView(r, "daemon")
+}
+
+/** Start the web view in the daemon (or reuse the running one) with a fresh one-time pairing link. */
+function startWebView(cl: BatonClient, args: Args) {
+  return cl.call("remote.start", {
     lan: args.flags.lan ? true : undefined,
     port: typeof args.flags.port === "string" ? Number(args.flags.port) : undefined,
     rotate: !!args.flags.rotate,
     tls: args.flags.https ? true : undefined,
     tailscale: args.flags.tailscale ? true : undefined,
   })
-  cl.close()
+}
+
+/** What the web view is, how to reach it, and how it ends. `foreground`: this process is Baton (ctrl+c stops everything). */
+function printWebView(r: Awaited<ReturnType<typeof startWebView>>, mode: "daemon" | "foreground" | "attached") {
   console.log(`${c.bold("Baton web view")} ${c.dim(r.lan ? "· reachable from your network" : "· this machine only (add --lan for your phone)")}\n`)
   // always light-on-dark, whatever the terminal's colors: scanners need the contrast the right way round
-  for (const l of r.qr) console.log(`  \x1b[97;40m${l}\x1b[0m`)
+  if (mode !== "foreground" || r.lan) for (const l of r.qr) console.log(`  \x1b[97;40m${l}\x1b[0m`)
   const mins = Math.max(1, Math.round((r.pairExpiresAt - Date.now()) / 60_000))
   console.log(`\n  ${c.cyan(r.pairUrl)}`)
-  console.log(`  ${c.dim(`scan it to pair this phone · code ${r.pairCode} · works once, for ${mins} minutes`)}`)
+  console.log(
+    `  ${c.dim(`${mode === "foreground" ? "opens this browser" : "scan it to pair this phone"} · code ${r.pairCode} · works once, for ${mins} minutes`)}`,
+  )
+  const ending =
+    mode === "foreground"
+      ? "ctrl+c stops the team and everything it started."
+      : mode === "attached"
+        ? "Added to the Baton session that is already open here; closing this command leaves it running."
+        : "It keeps running in the daemon; `baton web --stop` turns it off."
   console.log(
     c.dim(`
   Each paired device gets its own key: \`baton web --devices\` lists them, \`--revoke <id|all>\` signs one out.
   Older shared links keep working until \`baton web --revoke legacy\` (or \`--rotate\` for a new one).
-  It keeps running in the daemon; \`baton web --stop\` turns it off.${r.lan && !r.tls && !r.publicUrl ? "\n  Plain HTTP on your network: use it on networks you trust, or add --https (self-signed) or --tailscale." : ""}${r.fingerprint ? `\n  HTTPS with Baton's own certificate: your browser asks to trust it once. SHA-256 fingerprint:\n  ${r.fingerprint}` : ""}${r.publicUrl ? "\n  Published on your tailnet with a real certificate: reachable wherever you're signed in to Tailscale." : ""}`),
+  ${ending}${r.lan && !r.tls && !r.publicUrl ? "\n  Plain HTTP on your network: use it on networks you trust, or add --https (self-signed) or --tailscale." : ""}${r.fingerprint ? `\n  HTTPS with Baton's own certificate: your browser asks to trust it once. SHA-256 fingerprint:\n  ${r.fingerprint}` : ""}${r.publicUrl ? "\n  Published on your tailnet with a real certificate: reachable wherever you're signed in to Tailscale." : ""}`),
   )
 }
 
-/** `baton gc`: worktrees (and base pins) of ended runs that hold nothing unmerged. */
-async function cmdGc(args: Args) {
-  const root = findProjectRoot(process.cwd())
-  const ws = loadConfig({ projectRoot: root }).config.workspace
-  const dryRun = !!args.flags["dry-run"]
-  // the running daemon's own worktrees are never touched
-  // (and neither are the worktrees its agents adopted from a resumed run, asked again before each removal)
-  const activeRuns: string[] = []
-  let inUse: (() => Promise<{ paths: string[]; branches: string[] }>) | undefined
-  let cl: Awaited<ReturnType<typeof connect>> | undefined
-  if (daemonListening(discoverSocket(root), root)) {
-    cl = await connect({ cwd: root, autostart: false, clientName: "cli" }).catch(() => undefined)
-    if (!cl) throw new Error("a daemon seems to be running but doesn't answer: run `baton stop` first, or try again")
-    const client = cl
-    activeRuns.push(client.runId)
-    inUse = () => client.call("workspaces.inUse", {})
-  }
+/** Is a TUI (another terminal) attached to this team? */
+async function tuiAttached(client: BatonClient): Promise<boolean> {
   try {
-    await runGc(root, ws, dryRun, activeRuns, inUse)
-  } finally {
-    cl?.close()
+    return hasTui((await client.call("state.snapshot", {})).viewers)
+  } catch {
+    return false
   }
 }
 
-async function runGc(
-  root: string,
-  ws: ReturnType<typeof loadConfig>["config"]["workspace"],
-  dryRun: boolean,
-  activeRuns: string[],
-  inUse: (() => Promise<{ paths: string[]; branches: string[] }>) | undefined,
-) {
-  const items = await gcWorktrees(root, { activeRuns, inUse, worktreeDir: worktreeRoot(root, ws), exclude: [...ws.link, ...ws.copy], dryRun: true })
-  if (!items.length) return console.log(c.dim("nothing to clean: no Baton worktrees or pins left over"))
-  const show = (it: (typeof items)[number], verb: string) =>
-    console.log(`  ${verb} ${it.path ?? it.pin}${it.branch ? c.dim(` (${it.branch})`) : ""} ${c.dim(`— ${it.reason}`)}`)
-  for (const it of items) show(it, it.action === "remove" ? c.yellow(dryRun ? "would remove" : "remove") : c.dim("keep"))
-  const doomed = items.filter((i) => i.action === "remove").length
-  if (dryRun || !doomed) return console.log(c.dim(doomed ? `\n${doomed} to remove: run \`baton gc\` without --dry-run` : "\nnothing to remove"))
-  const done = await gcWorktrees(root, { activeRuns, inUse, worktreeDir: worktreeRoot(root, ws), exclude: [...ws.link, ...ws.copy] })
-  const removed = done.filter((i) => i.action === "remove").length
-  for (const it of done.filter((i) => i.action === "keep" && i.reason.startsWith("git worktree remove failed"))) show(it, c.red("failed"))
-  console.log(`  ${c.green("✓")} removed ${removed}`)
+/**
+ * Baton with the web view as its interface and no TUI (`baton web`, `baton --web`, ui.start = "web"):
+ * start or attach the daemon, serve the web view, open it in the browser, and stay until ctrl+c,
+ * which stops the team the way closing the TUI does. A daemon this command did not start (one left
+ * running headless) is left running; a session that already has a TUI just gets the web view added.
+ */
+async function runWebMode(args: Args) {
+  const root = resolve(typeof args.flags.root === "string" ? args.flags.root : findProjectRoot(process.cwd()))
+  if (!isInitialized(root)) await initProject({ root, yes: !!args.flags.yes })
+  const upgraded = await upgradeDaemon(root, !!args.flags.yes)
+  await compactLog(root)
+  const running = await connect({ cwd: root, autostart: false, clientName: "web-host" }).catch(() => undefined)
+  // a TUI is already open here: this is the old `baton web` (a link for the phone), not a second owner
+  if (running) {
+    if (await tuiAttached(running)) {
+      const r = await startWebView(running, args)
+      running.close()
+      return printWebView(r, "attached")
+    }
+  }
+  // started here: this process owns the team and stops it when it ends
+  const client = running ?? (await connect({ cwd: root, daemonCommand: sessionDaemonCommand, clientName: "web-host" }))
+  const owned = !running
+  await applyAutonomyFlag(client, args.flags)
+  let resume = args.flags.continue || (upgraded && args.flags.resume === undefined) ? "last" : args.flags.resume
+  const task = args._.join(" ").trim()
+  if (resume === undefined && !task && !args.flags.new && owned) {
+    const run = runToContinue((await client.call("runs.list", { limit: 50 })).runs)
+    if (run) {
+      resume = run.runId
+      console.log(c.dim(`continuing "${runLabel(run)}" · baton web --new starts a fresh conversation`))
+    }
+  }
+  if (typeof resume === "string") {
+    const run = await findRun(client, resume)
+    await client.call("run.resume", { runId: run.runId }).catch((e) => console.error(c.red(`baton: ${e instanceof Error ? e.message : e}`)))
+  }
+  if (task) await client.submit(task).catch((e) => console.error(c.red(`baton: ${e instanceof Error ? e.message : e}`)))
+  const r = await startWebView(client, args)
+  printWebView(r, "foreground")
+  if (shouldOpenBrowser(args.flags)) {
+    if (!openBrowser(r.pairUrl)) console.log(c.dim("\n  (couldn't open a browser here: open the link above)"))
+  }
+  const background = (await tuiConfig(client, root, args.flags)).daemon.background
+  await new Promise<void>((done) => {
+    let ending = false
+    const end = async () => {
+      // a second ctrl+c while it is still stopping: don't wait
+      if (ending) process.exit(130)
+      ending = true
+      if (!owned) {
+        say(c.dim("\nleaving the team running (it was started elsewhere)"))
+        client.close()
+      } else if (background) {
+        say(c.dim("\nleaving the team working in the background (daemon.background)"))
+        await client.detach().catch(() => {})
+        client.close()
+      } else if (await tuiAttached(client)) {
+        // someone opened the TUI on this team from another terminal: don't stop it under them
+        say(c.dim("\nleaving the team running: a Baton terminal is attached to it"))
+        await client.detach().catch(() => {})
+        client.close()
+      } else {
+        say("")
+        await stopSession(root, client)
+      }
+      done()
+    }
+    for (const sig of ["SIGINT", "SIGTERM", "SIGHUP", "SIGBREAK"] as const) process.on(sig, () => void end())
+    client.onClose(() => {
+      if (ending) return
+      ending = true
+      say(c.dim("\nthe daemon stopped"))
+      done()
+    })
+  })
+  process.exit(0)
 }
 
 async function cmdHistory() {
@@ -1225,16 +1233,18 @@ ${b("Examples")}
 
 ${b("Commands")}
   baton [task]          start or attach                    baton doctor          check terminal, agents, auth
-  baton resume [run]    bring a past run's agents back     baton compact         shrink this project's event log
+  baton resume [run]    bring a past run's agents back     baton compact         shrink the event log (not /compact)
   baton demo [task]     simulated agents                   baton agents          installed agent CLIs
   baton run "<task>"    headless run (--json)              baton history         past runs (resume: ctrl+r)
   baton init            re-run project setup               baton export <run>    run as Markdown / --format html
   baton ps | stop       daemon status / stop everything    baton trust           allow project commands
   baton move [dir]      move this session to another folder (wrong project?) · --merge / --stop its workers
-  baton gc [--dry-run]  remove worktrees of ended runs that hold nothing unmerged
-  baton web [--lan]     follow & approve from your phone (QR code to pair · --devices · --revoke <id|all>)
+  baton clean           free disk: what Baton keeps (per project, per kind) and what can go · --dry-run · --all · --yes (\`baton gc\` too)
+  baton web [--lan]     Baton in your browser, no TUI: opens it, ctrl+c stops everything (--no-open · --lan for a phone · --devices · --revoke <id|all> · --stop)
+                        \`baton --web\` is the same · set ui.start = "web" to make plain \`baton\` start this way · \`baton --tui\` overrides
   baton web --share     a read-only link to watch the run (--expires 2h · --name "Sam" · --max-viewers 5)
   baton mcp             Baton as an MCP server: let Claude Desktop / Cursor / any agent run your team
+  baton acp             Baton as an ACP agent: add it to Zed (or any ACP editor) as an agent
   baton a2a [--stop]    serve this team as an A2A agent (other agents send it tasks)
   baton login [agent]   sign in to an agent with its own login (Claude Code, Codex, OpenCode, …)
   baton selftest [agent…]  which agent integrations still work after a CLI update (free · --real: small paid task · --json)
@@ -1257,7 +1267,8 @@ ${b("Flags")}
   -y/--yes  --help  --version
 
 ${b("In the app")}
-  ctrl+c twice: quit and stop all agents (/quit leaves them running) · select text with the mouse to copy it
+  ctrl+c twice or /quit: quit and stop all agents (closing the window does too) · /detach leaves them working (daemon.background = true: always)
+  select text with the mouse to copy it
   @name talk to an agent · / commands · shift+tab autonomy · ctrl+a inbox · ctrl+d changes · ctrl+s settings
   ctrl+t themes · /style looks · ? all keys · /guide lessons
 
@@ -1291,9 +1302,11 @@ const COMMANDS = [
   "resume",
   "compact",
   "gc",
+  "clean",
   "export",
   "web",
   "mcp",
+  "acp",
   "a2a",
   "login",
   "update",
@@ -1369,14 +1382,17 @@ async function main() {
       return cmdHistory()
     case "resume":
       return cmdStart({ _: sub._.slice(1), flags: { ...sub.flags, resume: sub._[0] ?? "last" } })
-    case "gc":
-      return cmdGc(sub)
+    case "gc": // the old name: same as `baton clean`
+    case "clean":
+      return cmdClean(findProjectRoot(process.cwd()), { dryRun: !!sub.flags["dry-run"], all: !!sub.flags.all, yes: !!sub.flags.yes })
     case "compact":
       return compactLog(findProjectRoot(process.cwd()), { force: true })
     case "web":
       return cmdWeb(sub)
     case "mcp":
       return cmdMcp(sub)
+    case "acp": // logic in acp-server.ts
+      return (await import("./acp-server.ts")).cmdAcp(args.flags, selfCommand())
     case "login":
       return cmdLogin(sub)
     case "update":

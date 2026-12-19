@@ -3,27 +3,28 @@
  * socket. Clients (TUI, CLI, SDK) come and go; agents keep running.
  */
 import { createHash } from "node:crypto"
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs"
+import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { type BatonConfig, checkForUpdate, EventStore, ensureBatonGitignore, loadConfig, projectPaths, type TrustEntry, updateCommand } from "@batonsh/kernel"
-import { BATON_VERSION, ipcPath } from "@batonsh/protocol"
+import { BATON_VERSION, ipcPath, killTreeBelow } from "@batonsh/protocol"
 import { ensureA2A, stopA2A } from "./a2a-server.ts"
 import { type ControlServer, startControlServer } from "./control.ts"
 import { attachDemoDirector } from "./demo.ts"
-import { gcWorktrees } from "./gc.ts"
+import { attachSweeper } from "./gc.ts"
 import { resumableAgents, resumeRun } from "./history.ts"
 import { startScheduler } from "./input.ts"
 import { type McpHttpServer, startMcpServer } from "./mcp.ts"
 import { resumeMoved, setMoveHandler, takeMoveBundle } from "./move.ts"
 import { loadPlugins } from "./plugins.ts"
+import { defaultDetectCache } from "./registry.ts"
 import { ensureRemote, stopRemote } from "./remote.ts"
 import { attachRemoteNotify } from "./remote-notify.ts"
 import { Runtime } from "./runtime.ts"
 import { stopScheduler } from "./schedule.ts"
+import { armHardStop, heldReasons } from "./stop-guard.ts"
 import { TelemetryExporter } from "./telemetry.ts"
 import { drainAgents, registerDaemon, takeResumeMarker, unregisterDaemon, writeResumeMarker } from "./update-restart.ts"
-import { worktreeRoot } from "./workspace.ts"
 
 /** How long after startup the worktree sweep runs (agents first). */
 const GC_DELAY_MS = 20_000
@@ -62,6 +63,17 @@ export interface DaemonOptions {
    * lock, to start the daemon there (the standalone daemon spawns one; clients also start it on connect).
    */
   onMoved?: (to: string) => void
+  /**
+   * Started for a person's session (the TUI, `baton web`): once the last such client is gone for
+   * `sessionGraceMs` without having detached (`/detach`, `daemon.background`), the daemon stops
+   * itself and its agents. Closing a window or killing the TUI must not leave a team working
+   * unseen. Headless daemons (`baton daemon`, `baton run`) are not session-bound.
+   */
+  sessionBound?: boolean
+  /** Grace before a lost session stops the daemon (default 3 s: a restarting client reconnects first). */
+  sessionGraceMs?: number
+  /** A stop that has not finished by then is forced: descendants are killed, the process exits (default 30 s). */
+  hardStopMs?: number
 }
 
 export interface Daemon {
@@ -162,7 +174,15 @@ export async function startDaemon(opts: DaemonOptions): Promise<Daemon> {
   }
   const storePath = opts.ephemeral ? ":memory:" : paths.state
   const continueRunId = opts.ephemeral ? undefined : findUnfinishedRun(storePath)
-  const runtime = new Runtime({ projectRoot: opts.projectRoot, config, storePath, continueRunId })
+  const runtime = new Runtime({
+    projectRoot: opts.projectRoot,
+    config,
+    storePath,
+    continueRunId,
+    configLoad: { projectRoot: opts.projectRoot, overrides: opts.overrides },
+    // agent detection survives daemon restarts (keyed by each CLI binary)
+    ...(opts.ephemeral ? {} : { detectCachePath: defaultDetectCache() }),
+  })
   for (const err of loaded.errors) runtime.emit({ type: "log", data: { level: "warn", message: err } })
   await runtime.init()
   // when continuing a run, restart the agents that were running
@@ -208,31 +228,12 @@ export async function startDaemon(opts: DaemonOptions): Promise<Daemon> {
     first.unref?.()
     daily.unref?.()
   }
-  // worktree hygiene: once startup has settled, clear out worktrees of ended runs that hold nothing unmerged
+  // disk hygiene (gc.ts): worktrees, branches, artifacts, old history — after startup settles, then periodically
+  const sweeper = opts.ephemeral ? undefined : attachSweeper(runtime, opts.projectRoot, { delayMs: GC_DELAY_MS })
+  // Claude sessions' private MCP files (they hold tokens) left behind by a daemon that died
   if (!opts.ephemeral) {
-    const sweep = setTimeout(() => {
-      if (stopping) return
-      const ws = runtime.config.workspace
-      if (ws.cleanup === "never") return
-      const log = (message: string) => runtime.emit({ type: "log", data: { level: "debug", message: `gc: ${message}` } })
-      void gcWorktrees(opts.projectRoot, {
-        activeRuns: [runtime.runId],
-        inUse: () => runtime.collab.workspaces.inUse(),
-        worktreeDir: worktreeRoot(opts.projectRoot, ws),
-        exclude: [...ws.link, ...ws.copy],
-        log,
-      })
-        .then((items) => {
-          const n = items.filter((i) => i.action === "remove").length
-          if (n)
-            runtime.emit({
-              type: "log",
-              data: { level: "info", message: `gc: removed ${n} leftover worktree${n === 1 ? "" : "s"} / pin${n === 1 ? "" : "s"}` },
-            })
-        })
-        .catch((e) => log(`skipped: ${e instanceof Error ? e.message : e}`))
-    }, GC_DELAY_MS)
-    sweep.unref?.()
+    const t = setTimeout(() => void import("@batonsh/adapter-claude").then((m) => m.sweepStaleMcpDirs()).catch(() => {}), GC_DELAY_MS)
+    t.unref?.()
   }
   const telemetry = config.telemetry.otlp_endpoint ? new TelemetryExporter(runtime, config.telemetry.otlp_endpoint) : undefined
 
@@ -240,6 +241,8 @@ export async function startDaemon(opts: DaemonOptions): Promise<Daemon> {
   runtime.mcpBaseUrl = mcp.url
 
   let stopping = false
+  let detached = false
+  const hardStopMs = opts.hardStopMs ?? 30_000
   const daemon: Daemon = {
     runtime,
     socketPath,
@@ -248,12 +251,36 @@ export async function startDaemon(opts: DaemonOptions): Promise<Daemon> {
     async stop(closing) {
       if (stopping) return
       stopping = true
+      // a stop that hangs (an agent that won't die, a stuck sweep) must not leave the team running;
+      // time spent saving work (holdStop) doesn't count. Only a standalone daemon process: an
+      // embedded one shares its process with the host.
+      const cancelHard = opts.exitOnStop
+        ? armHardStop({
+            ms: hardStopMs,
+            held: () => heldReasons(runtime).length > 0,
+            onFire: () => {
+              const pending = [...runtime.agents.values()].map((a) => a.info.name)
+              const line = `stop did not finish in ${Math.round(hardStopMs / 1000)}s: killing what is left (agents not yet closed: ${pending.join(", ") || "none"})`
+              try {
+                appendFileSync(paths.log, `${new Date().toISOString()} ${line}\n`)
+              } catch {}
+              try {
+                runtime.emit({ type: "log", data: { level: "error", message: line } })
+              } catch {}
+              void killTreeBelow(process.pid).finally(() => process.exit(1))
+            },
+          })
+        : () => {}
+      if (sessionTimer) clearTimeout(sessionTimer)
+      if (idleTimer) clearTimeout(idleTimer)
       stopDemo?.()
       stopRemote(runtime)
       stopA2A(runtime)
       stopScheduler(runtime)
       daemon.control.stop(closing)
+      await sweeper?.halt()
       await runtime.close()
+      await sweeper?.retire()
       await telemetry?.stop()
       mcp.stop()
       if (!opts.ephemeral) {
@@ -263,6 +290,7 @@ export async function startDaemon(opts: DaemonOptions): Promise<Daemon> {
         } catch {}
       }
       releaseLock()
+      cancelHard()
       if (closing?.reason === "move" && closing.root) {
         try {
           opts.onMoved?.(closing.root)
@@ -273,6 +301,9 @@ export async function startDaemon(opts: DaemonOptions): Promise<Daemon> {
   }
   // daemon.persist = false: stop once the last client has been gone for a grace period
   let idleTimer: ReturnType<typeof setTimeout> | undefined
+  let sessionTimer: ReturnType<typeof setTimeout> | undefined
+  let everInteractive = false
+  const sessionBound = () => !!opts.sessionBound && !detached && !runtime.config.daemon.background
   daemon.control = startControlServer(runtime, socketPath, {
     onShutdown: (update) => {
       if (!update) return void daemon.stop()
@@ -292,10 +323,33 @@ export async function startDaemon(opts: DaemonOptions): Promise<Daemon> {
       warnUntrusted(fresh.untrusted)
       return { errors: fresh.errors }
     },
-    onClientsChanged: (n) => {
+    onClientsChanged: (n, interactive) => {
       if (idleTimer) clearTimeout(idleTimer)
       idleTimer = undefined
       if (n === 0 && !runtime.config.daemon.persist && !opts.ephemeral) idleTimer = setTimeout(() => void daemon.stop(), 5000)
+      // a person's session came back or started: it owns the team again
+      if (interactive > 0) {
+        everInteractive = true
+        if (sessionTimer) clearTimeout(sessionTimer)
+        sessionTimer = undefined
+        return
+      }
+      // the last one is gone and never said goodbye (window closed, TUI killed or crashed): stop
+      // everything after a short grace. A clean exit has either stopped the daemon already or detached.
+      if (everInteractive && !sessionTimer && sessionBound()) {
+        sessionTimer = setTimeout(() => {
+          sessionTimer = undefined
+          if (stopping || !sessionBound()) return
+          runtime.emit({ type: "log", data: { level: "info", message: "the session ended without a goodbye: stopping the team" } })
+          void daemon.stop()
+        }, opts.sessionGraceMs ?? 3000)
+        sessionTimer.unref?.()
+      }
+    },
+    onDetach: () => {
+      detached = true
+      if (sessionTimer) clearTimeout(sessionTimer)
+      sessionTimer = undefined
     },
   })
   if (!opts.ephemeral) {

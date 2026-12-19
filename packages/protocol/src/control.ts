@@ -2,7 +2,7 @@
  * Baton Control Protocol — JSON-RPC 2.0 between clients (TUI, CLI, SDK users) and batond,
  * newline-delimited over a Unix domain socket (or WebSocket).
  */
-import type { DetectResult, ModelDetail } from "./adapter.ts"
+import type { DetectResult, EffortLevel, ModelDetail } from "./adapter.ts"
 import type { AgentInfo, AgentStatus, BatonEvent, BusKind, Delivery, PermissionOption, Question, TaskState, ToolKind } from "./events.ts"
 
 export const CONTROL_PROTOCOL_VERSION = 1
@@ -50,6 +50,8 @@ export const REQUIRED_PARAMS: Partial<Record<string, string[]>> = {
   "agent.kill": ["agentId"],
   "agent.rename": ["agentId"],
   "agent.sleep": ["agentId"],
+  "btw.ask": ["question"],
+  "btw.close": ["threadId"],
   "process.kill": ["agentId", "pid"],
   "leftovers.resolve": ["batchId", "end"],
   "leftovers.end": ["pid"],
@@ -115,6 +117,8 @@ export interface AgentView extends AgentInfo {
     contextLimit?: number
     contextPct?: number
   }
+  /** Spent on `/btw` side questions to this agent (also in the run's total; not in `usage`). */
+  btwUsd?: number
   toolCalls: number
   diff: { added: number; removed: number }
   sessionId?: string
@@ -144,6 +148,10 @@ export interface PendingApproval {
   cwd?: string
   options: PermissionOption[]
   ts: number
+  /** The rule "always allow" would save (the agent's own suggestion). */
+  rule?: { kinds?: string[]; match?: string }
+  /** A plan waiting for approval (`detail` is the plan): approve = carry it out, deny = ask for changes. */
+  plan?: boolean
 }
 
 /** A question an agent is waiting on the user to answer. */
@@ -199,6 +207,10 @@ export interface Snapshot {
   projectName: string
   branch?: string
   mode: string
+  /** The lead model chosen before the lead exists (applies when it starts). */
+  leadModel?: string
+  /** The lead effort chosen before the lead exists (applies when it starts). */
+  leadEffort?: string
   autonomy?: "normal" | "ask" | "auto" | "yolo"
   /** The run budget set for this run (budget.set), when one was. */
   budgetUsd?: number
@@ -236,6 +248,17 @@ export interface Snapshot {
   planDoc?: PlanDocView
   /** Open "turn this into a rule?" offers (learning from corrections). */
   learnOffers?: LearnOfferView[]
+  /** Rate limits / quota per vendor, as the agents last reported them. */
+  quota?: QuotaView[]
+}
+
+/** A vendor's rate limits / quota as last reported (quota.updated, windows merged by id). */
+export interface QuotaView {
+  vendor: string
+  windows: { id: string; label?: string; usedPct: number; windowMins?: number; resetsAt?: number }[]
+  status?: "ok" | "warning" | "limited"
+  plan?: string
+  ts: number
 }
 
 /** One change to the team's PLAN doc: who, when, which section ("*" = the whole doc), the version it made. */
@@ -314,6 +337,8 @@ export interface SpawnParams {
   adapter: string
   name?: string
   model?: string
+  /** Reasoning effort (low … max) for agents that support it. */
+  effort?: string
   role?: string
   label?: string
   prompt?: string
@@ -337,6 +362,8 @@ export interface SpawnParams {
   acceptance?: string
   /** read-only: may not edit files (enforced by Baton's policy, even in yolo). */
   access?: "read-only" | "write"
+  /** plan: starts read-only and asks you to approve its plan before it changes anything. */
+  mode?: "normal" | "plan"
   /**
    * Auto-review loop: its result goes to a reviewer first; changes requested go back to it until
    * approved (or workspace.review_loop.max_rounds). false opts out of a configured loop.
@@ -391,7 +418,7 @@ export interface ControlMethods {
   "agent.handback": { params: { agentId: string }; result: { ok: boolean } }
   "agents.detect": { params: { refresh?: boolean } | undefined; result: { adapters: (DetectResult & { id: string; displayName: string })[] } }
   /** Models an agent offers (an adapter id or a configured profile): for pickers and completion. */
-  "agents.models": { params: { adapter: string }; result: { models: string[]; details?: ModelDetail[] } }
+  "agents.models": { params: { adapter: string }; result: { models: string[]; details?: ModelDetail[]; efforts?: EffortLevel[] } }
   "bus.send": {
     params: { from?: string; to: string; body: string; kind?: BusKind; delivery?: Delivery }
     result: { messageId: string }
@@ -561,6 +588,8 @@ export interface ControlMethods {
   }
   /** Worktrees (paths, branches) the daemon's agents are using, adopted ones included: `baton gc` keeps off them. */
   "workspaces.inUse": { params: Record<string, never> | undefined; result: { paths: string[]; branches: string[] } }
+  /** `/clean`: free disk (left-over worktrees, merged branches, old artifacts and history); `summary` is one line, `lines` the details. */
+  "storage.clean": { params: { dryRun?: boolean } | undefined; result: { summary: string; lines: string[] } }
   "plan.decide": { params: { approved: boolean; notes?: string }; result: { ok: boolean } }
   /** Spec-first: approve the proposed spec and its tests, or request changes (`notes` go back to the lead). */
   "spec.decide": { params: { approved: boolean; notes?: string }; result: { ok: boolean } }
@@ -594,10 +623,27 @@ export interface ControlMethods {
     params: { update?: { version: string; drainMs?: number; interrupt?: boolean } } | undefined
     result: { ok: true; runId?: string; busy?: string[] }
   }
+  /**
+   * Leave the team running in the background: the daemon stops shutting itself down when its
+   * interactive client goes away (`/detach`, `daemon.background`). It lasts until the daemon stops.
+   */
+  "daemon.detach": { params: Record<string, never> | undefined; result: { ok: true } }
   /** Memory per agent (its process tree), sampled every 10 s while some client keeps asking (`watch`). */
   "resources.snapshot": { params: { watch?: boolean } | undefined; result: ResourcesSnapshot }
   /** Put an idle worker to sleep now (the idle-sleep path: session closed, wakes on the next message). */
   "agent.sleep": { params: { agentId: string }; result: { ok: boolean; reason?: string } }
+  /** `/btw`: a side question to an agent's context (default: the lead); the answer streams as btw.* events. */
+  "btw.ask": {
+    params: { question: string; target?: string; threadId?: string }
+    result: { btwId: string; threadId: string; agentId: string; agent: string; path: "fork" | "digest" }
+  }
+  "btw.close": { params: { threadId: string }; result: { ok: boolean } }
+  /** What each agent has running (its process tree without its own CLI): pid, command, memory, cpu, age, port. Same sampler as resources.snapshot. */
+  "processes.list": { params: { agent?: string; watch?: boolean } | undefined; result: ProcessesSnapshot }
+  /** `/fork`: a new agent whose session is a fork of `source`'s, in a worktree seeded from the source's current files. */
+  "agent.fork": { params: { source: string; task?: string; name?: string }; result: { agentId: string; name: string; from: string; mode: "native" } }
+  /** `/revive`: bring an exited or sleeping agent of this run back with its session and worktree. */
+  "agent.revive": { params: { agent: string }; result: { agentId: string; name: string; state: "woke" | "revived" } }
   /** End one helper process (and its children) in an agent's tree; never the agent's own CLI (use agent.kill). */
   "process.kill": { params: { agentId: string; pid: number }; result: { ok: true; name: string } }
   /**
@@ -667,6 +713,40 @@ export interface ProcInfo {
   rss: number
   /** The agent's own CLI (a root of its tree). */
   root?: boolean
+}
+
+/** One process an agent has running (never the agent's own CLI, never Baton's). */
+export interface ProcessInfo {
+  pid: number
+  ppid: number
+  name: string
+  /** Full command line, where the OS gives it. */
+  cmd?: string
+  /** Resident memory, bytes. */
+  rss: number
+  /** CPU share since it started, percent (macOS / Linux; unknown on Windows). */
+  cpu?: number
+  /** Start time, ms since the epoch. */
+  started?: number
+  /** TCP ports it listens on. */
+  ports?: number[]
+}
+
+export interface AgentProcesses {
+  agentId: string
+  name: string
+  status: AgentStatus
+  /** Memory of the agent's own CLI (not listed). */
+  cliRss: number
+  /** Everything it has running below its CLI, biggest first. */
+  procs: ProcessInfo[]
+}
+
+export interface ProcessesSnapshot {
+  /** When the process table was read. */
+  at: number
+  agents: AgentProcesses[]
+  error?: string
 }
 
 export interface AgentMemory {

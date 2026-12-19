@@ -11,9 +11,12 @@ export type SettingType =
   | { kind: "style" }
   /** A layout preset: built-ins and the project's own; enter opens the picker. */
   | { kind: "layout" }
-  | { kind: "adapter" }
+  /** An installed agent; `auto` adds an empty choice (e.g. the reviewer: a different vendor than the author). */
+  | { kind: "adapter"; auto?: boolean }
   /** A model for the agent named by the setting at `adapterKey`: ←→ picks from its list, enter types one. */
   | { kind: "model"; adapterKey: string; placeholder?: string }
+  /** A reasoning effort for the agent at `adapterKey` (its model at `modelKey`, when set): ←→ picks from the levels it supports. */
+  | { kind: "effort"; adapterKey: string; modelKey?: string }
   | { kind: "list"; options?: readonly string[] }
 
 export interface SettingDef {
@@ -24,6 +27,8 @@ export interface SettingDef {
   type: SettingType
   /** Applies instantly in the UI (no daemon reload needed). */
   ui?: boolean
+  /** May hold a token or a private URL: hidden on screen in streamer mode. */
+  sensitive?: boolean
 }
 
 export interface SettingSection {
@@ -220,6 +225,14 @@ export const SETTINGS: SettingDef[] = [
     ui: true,
   },
   {
+    key: "ui.streamer",
+    section: "Layout",
+    label: "Streamer mode",
+    help: "For streams and screen recordings: masks API keys, passwords, emails, IP addresses, phone numbers, your home folder and hostname on screen, and hides share links and QR codes. Only the display: agents and saved runs keep the real text. /streamer toggles.",
+    type: { kind: "bool" },
+    ui: true,
+  },
+  {
     key: "ui.markdown",
     section: "Layout",
     label: "Render Markdown",
@@ -372,6 +385,13 @@ export const SETTINGS: SettingDef[] = [
     type: e("ask", "auto-edit", "auto", "yolo"),
   },
   {
+    key: "defaults.mode",
+    section: "Autonomy & safety",
+    label: "Workers start in",
+    help: "plan: new workers only read and think until you approve their plan (/plan <agent> on|off).",
+    type: e("normal", "plan"),
+  },
+  {
     key: "policy.timeout_s",
     section: "Autonomy & safety",
     label: "Auto-deny after",
@@ -450,6 +470,13 @@ export const SETTINGS: SettingDef[] = [
     type: { kind: "model", adapterKey: "orchestrator.agent", placeholder: "default" },
   },
   {
+    key: "orchestrator.effort",
+    section: "Orchestrator",
+    label: "Lead effort",
+    help: "Reasoning effort for the lead (empty = the agent's default). ←→ picks from the levels the agent supports; agents without effort levels ignore it. /effort orchestrator <level> sets it for the next lead.",
+    type: { kind: "effort", adapterKey: "orchestrator.agent", modelKey: "orchestrator.model" },
+  },
+  {
     key: "orchestrator.mode",
     section: "Orchestrator",
     label: "Playbook",
@@ -470,6 +497,13 @@ export const SETTINGS: SettingDef[] = [
     help: "Before any code the lead writes SPEC.md and failing acceptance tests; you approve them in one card, then they are the workers' acceptance.",
     type: { kind: "bool" },
   },
+  {
+    key: "orchestrator.style",
+    section: "Orchestrator",
+    label: "Lead output style",
+    help: "A named instruction preset for the lead's answers: concise, explanatory, review-only or your own [styles.<name>] (empty = none). /style <name> changes it live; applies from its next turn.",
+    type: { kind: "string", optional: true, placeholder: "none" },
+  },
   // ── Agents
   { key: "defaults.worker", section: "Agents", label: "Default worker", help: "Adapter used by /spawn without arguments.", type: { kind: "adapter" } },
   {
@@ -478,6 +512,20 @@ export const SETTINGS: SettingDef[] = [
     label: "Worker model",
     help: "Model for workers on the default worker agent (empty = the agent's default; the lead can still pick per task). ←→ picks from the models the agent offers; enter types any name.",
     type: { kind: "model", adapterKey: "defaults.worker", placeholder: "default" },
+  },
+  {
+    key: "defaults.effort",
+    section: "Agents",
+    label: "Worker effort",
+    help: "Reasoning effort for workers on the default worker agent (empty = the agent's default; the lead can still pick per task). ←→ picks from the levels the agent supports.",
+    type: { kind: "effort", adapterKey: "defaults.worker", modelKey: "defaults.model" },
+  },
+  {
+    key: "defaults.style",
+    section: "Agents",
+    label: "Worker output style",
+    help: "A named instruction preset for workers' answers: concise, explanatory, review-only or your own [styles.<name>] (empty = none). /style <name> <agent> changes one live.",
+    type: { kind: "string", optional: true, placeholder: "none" },
   },
   // ── Team features
   {
@@ -562,8 +610,22 @@ export const SETTINGS: SettingDef[] = [
     key: "workspace.reviewer",
     section: "Workspaces",
     label: "Reviewer",
-    help: "Adapter used for reviews (empty = a different vendor than the author).",
-    type: { kind: "string", optional: true, placeholder: "auto" },
+    help: "Agent used for reviews. auto = a different vendor than the author.",
+    type: { kind: "adapter", auto: true },
+  },
+  {
+    key: "workspace.reviewer_model",
+    section: "Workspaces",
+    label: "Reviewer model",
+    help: "Model for reviews (empty = the agent's default). Applies only once a reviewer agent is chosen above, not with auto. ←→ picks; enter types any name.",
+    type: { kind: "model", adapterKey: "workspace.reviewer", placeholder: "default" },
+  },
+  {
+    key: "workspace.reviewer_effort",
+    section: "Workspaces",
+    label: "Reviewer effort",
+    help: "Reasoning effort for reviews (empty = the agent's default). Applies only once a reviewer agent is chosen above, not with auto. ←→ picks from the levels the agent supports.",
+    type: { kind: "effort", adapterKey: "workspace.reviewer", modelKey: "workspace.reviewer_model" },
   },
   {
     key: "workspace.verify",
@@ -585,6 +647,13 @@ export const SETTINGS: SettingDef[] = [
     label: "Cleanup",
     help: "merged keeps worktrees that still hold unmerged work.",
     type: e("merged", "always", "never"),
+  },
+  {
+    key: "workspace.kill_merged",
+    section: "Workspaces",
+    label: "Stop merged workers",
+    help: "A worker is stopped (and leaves the swarm) once its work is merged; off keeps it running.",
+    type: { kind: "bool" },
   },
   {
     key: "workspace.conflict_check",
@@ -620,6 +689,20 @@ export const SETTINGS: SettingDef[] = [
     label: "Checkpoint every",
     help: "Busy time between asking a worker to save where it is (a fresh session continues from it). 0 = off.",
     type: { kind: "number", min: 0, max: 3600, step: 60, unit: "s" },
+  },
+  {
+    key: "workspace.rewind",
+    section: "Workspaces",
+    label: "Rewind snapshots",
+    help: "Snapshot each agent's files before every turn (private git refs), so /rewind <agent> <turn> can restore them.",
+    type: { kind: "bool" },
+  },
+  {
+    key: "workspace.rewind_keep",
+    section: "Workspaces",
+    label: "Rewind turns kept",
+    help: "Turn snapshots kept per agent; older ones are dropped.",
+    type: { kind: "number", min: 1, max: 500, step: 10, unit: "turns" },
   },
   // ── Notifications
   {
@@ -669,6 +752,7 @@ export const SETTINGS: SettingDef[] = [
     label: "Webhook URL",
     help: "POST every notification here, even with no TUI attached — e.g. https://ntfy.sh/<topic> for phone push, or a Slack webhook.",
     type: { kind: "string", optional: true, placeholder: "none" },
+    sensitive: true,
   },
   {
     key: "notify.webhook_format",
@@ -683,6 +767,7 @@ export const SETTINGS: SettingDef[] = [
     label: "Notify command",
     help: "Shell command per notification (JSON on stdin, $BATON_TITLE / $BATON_BODY).",
     type: { kind: "string", optional: true, placeholder: "none" },
+    sensitive: true,
   },
   // ── Advanced
   {

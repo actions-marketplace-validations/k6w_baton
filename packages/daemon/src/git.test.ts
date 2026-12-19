@@ -2,7 +2,7 @@ import { describe, expect, setDefaultTimeout, test } from "bun:test"
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { GIT_TIMEOUT_MS, GIT_WRITE_TIMEOUT_MS, git, headCommit, isGitWrite, seedIndex, snapshotTree } from "./git.ts"
+import { GIT_TIMEOUT_MS, GIT_WRITE_TIMEOUT_MS, git, headCommit, isGitWrite, notIgnored, seedIndex, snapshotTree } from "./git.ts"
 
 setDefaultTimeout(60_000)
 
@@ -22,6 +22,44 @@ async function seeds(cwd: string): Promise<boolean> {
     rmSync(dir, { recursive: true, force: true })
   }
 }
+
+test("snapshotTree works when .gitignore lists Baton's runtime files (git rejects excludes for ignored paths)", async () => {
+  const d = mkdtempSync(join(tmpdir(), "baton-snap-"))
+  try {
+    await git(d, ["init", "-q", "-b", "main"])
+    await git(d, ["config", "core.autocrlf", "false"])
+    writeFileSync(join(d, ".gitignore"), ".baton/run/\n.baton/state.db*\n")
+    writeFileSync(join(d, "a.txt"), "a\n")
+    await git(d, ["add", "-A"])
+    await git(d, ["commit", "-q", "-m", "init"])
+    mkdirSync(join(d, ".baton", "run"), { recursive: true })
+    mkdirSync(join(d, ".baton", "full"), { recursive: true })
+    writeFileSync(join(d, ".baton", "run", "daemon.log"), "x\n")
+    writeFileSync(join(d, ".baton", "state.db"), "x\n")
+    writeFileSync(join(d, ".baton", "notes.md"), "note\n") // runtime, not ignored: still left out
+    writeFileSync(join(d, ".baton", "full", "r.txt"), "x\n")
+    writeFileSync(join(d, ".baton", "config.toml"), "# user file\n")
+    const tree = await same(d)
+    const files = (await git(d, ["ls-tree", "-r", "--name-only", tree])).stdout.trim().split("\n")
+    expect(files.sort()).toEqual([".baton/config.toml", ".gitignore", "a.txt"])
+    // the whole folder ignored: nothing of it is added, and the add still succeeds
+    writeFileSync(join(d, ".gitignore"), ".baton/\n")
+    const all = (await git(d, ["ls-tree", "-r", "--name-only", await same(d)])).stdout.trim().split("\n")
+    expect(all.sort()).toEqual([".gitignore", "a.txt"])
+    // a runtime file that is committed AND ignored: its exclude is refused too; the entry stays as HEAD has it
+    writeFileSync(join(d, ".gitignore"), "")
+    await git(d, ["add", "-f", ".gitignore", ".baton/notes.md", ".baton/run/daemon.log"])
+    await git(d, ["commit", "-q", "-m", "runtime files committed"])
+    writeFileSync(join(d, ".gitignore"), ".baton/\n")
+    writeFileSync(join(d, ".baton", "notes.md"), "changed\n")
+    writeFileSync(join(d, ".baton", "run", "daemon.log"), "changed\n")
+    const kept = await same(d)
+    expect((await git(d, ["show", `${kept}:.baton/notes.md`])).stdout).toBe("note\n")
+    expect((await git(d, ["show", `${kept}:.baton/run/daemon.log`])).stdout).toBe("x\n")
+  } finally {
+    rmSync(d, { recursive: true, force: true })
+  }
+})
 
 describe("snapshotTree seeded from the repository's index", () => {
   test("gives the same tree as a plain read-tree snapshot", async () => {
@@ -130,6 +168,55 @@ describe("git call timeouts", () => {
       rmSync(d, { recursive: true, force: true })
     }
   })
+})
+
+describe("seedIndex probes (cached per repository)", () => {
+  test("a config change between snapshots is noticed: autocrlf or splitIndex turned on stops seeding", async () => {
+    const d = mkdtempSync(join(tmpdir(), "baton-seedcfg-"))
+    try {
+      await git(d, ["init", "-q", "-b", "main"])
+      await git(d, ["config", "core.autocrlf", "false"])
+      writeFileSync(join(d, "a.txt"), "one\ntwo\n")
+      await git(d, ["add", "-A"])
+      await git(d, ["commit", "-q", "-m", "init"])
+      expect(await seeds(d)).toBe(true)
+      expect(await seeds(d)).toBe(true)
+      await git(d, ["config", "core.autocrlf", "true"])
+      expect(await seeds(d)).toBe(false)
+      await same(d)
+      await git(d, ["config", "core.autocrlf", "false"])
+      expect(await seeds(d)).toBe(true)
+      await git(d, ["config", "core.splitIndex", "true"])
+      expect(await seeds(d)).toBe(false)
+      await same(d)
+    } finally {
+      rmSync(d, { recursive: true, force: true })
+    }
+  })
+})
+
+test("excludes are checked against .gitignore in one call: ignored ones skipped, the rest left out of the snapshot", async () => {
+  const d = mkdtempSync(join(tmpdir(), "baton-excl-"))
+  try {
+    await git(d, ["init", "-q", "-b", "main"])
+    writeFileSync(join(d, ".gitignore"), "ignored/\n")
+    writeFileSync(join(d, "a.txt"), "a\n")
+    await git(d, ["add", "-A"])
+    await git(d, ["commit", "-q", "-m", "init"])
+    mkdirSync(join(d, "ignored"))
+    writeFileSync(join(d, "ignored", "x"), "x\n")
+    writeFileSync(join(d, ".env"), "SECRET=1\n")
+    mkdirSync(join(d, "deps"))
+    writeFileSync(join(d, "deps", "y"), "y\n")
+    const tree = await same(d, ["ignored", ".env", "deps"])
+    expect(await notIgnored(d, ["ignored", ".env", "deps"])).toEqual([".env", "deps"])
+    // a path git can't check fails the batched call: the others are still told apart one by one
+    expect(await notIgnored(d, ["ignored", ".env", "../outside", "deps"])).toEqual([".env", "../outside", "deps"])
+    const names = (await git(d, ["ls-tree", "-r", "--name-only", tree])).stdout.trim().split("\n")
+    expect(names.sort()).toEqual([".gitignore", "a.txt"])
+  } finally {
+    rmSync(d, { recursive: true, force: true })
+  }
 })
 
 describe("seedIndex fallback", () => {

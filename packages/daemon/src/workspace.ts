@@ -10,12 +10,15 @@
  */
 
 import { createHash } from "node:crypto"
-import { copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, rmdirSync, rmSync, symlinkSync } from "node:fs"
+import { copyFileSync, existsSync, mkdirSync, rmdirSync, rmSync } from "node:fs"
 import { basename, dirname, join, resolve } from "node:path"
 import type { BatonConfig } from "@batonsh/kernel"
 import { stateDir } from "@batonsh/kernel"
 import { hunkPatch, runCapture, shellCommand, splitPatch } from "@batonsh/protocol"
+import { provisionDeps } from "./deps.ts"
+import { branchVerdict, isWip, presentExcludes, retireWorktree } from "./gc.ts"
 import {
+  addedPaths,
   applyPatch,
   branchExists,
   checkoutPaths,
@@ -23,6 +26,7 @@ import {
   diffHunks,
   diffPatch,
   diffStat,
+  diffStatBlobs,
   emptyTree,
   type FileStat,
   git,
@@ -45,6 +49,7 @@ import {
   treeOf,
   userIdentity,
 } from "./git.ts"
+import { ChangeWatcher } from "./worktree-watch.ts"
 
 export interface Workspace {
   agentId: string
@@ -116,8 +121,13 @@ function mergeRanges(ranges: [number, number][]): [number, number][] {
   return out
 }
 
+/** Adopted workspaces: their full exclude list (nested dependency folders) is being worked out. */
+const excludesReady = new WeakMap<Workspace, Promise<void>>()
+
 /** The base each workspace's current `snapshot` commit was made on (its parent). */
 const snapshotBase = new WeakMap<Workspace, string>()
+/** The object id of each changed file in the snapshot (conflict checks: did the files both agents changed change?). */
+const snapshotBlobs = new WeakMap<Workspace, Map<string, string>>()
 
 export function worktreeRoot(projectRoot: string, cfg: Cfg): string {
   if (cfg.dir) return cfg.dir
@@ -145,6 +155,8 @@ export class WorkspaceManager {
   private history: UndoEntry[] = []
   private repo: boolean | undefined
   private loc: { prefix: string; top: string } | undefined
+  /** Runs workspace.verify (the runtime sends it through its check queue); a plain run by default. */
+  verifyRunner: (cmd: string, cwd: string, timeoutMs: number) => Promise<{ code: number; output: string }> = runShell
 
   constructor(
     readonly projectRoot: string,
@@ -204,7 +216,7 @@ export class WorkspaceManager {
   }
 
   /** Create the agent's workspace. Falls back to a shared workspace outside git repos. */
-  async create(agentId: string, agentName: string, isolation: "worktree" | "shared"): Promise<Workspace> {
+  async create(agentId: string, agentName: string, isolation: "worktree" | "shared", seedFrom?: string): Promise<Workspace> {
     if (isolation === "shared" || !(await this.isRepo())) {
       const ws: Workspace = { agentId, agentName, mode: "shared", path: this.projectRoot, exclude: [], files: [], merged: false }
       this.byAgent.set(agentId, ws)
@@ -224,24 +236,27 @@ export class WorkspaceManager {
     // uncommitted edits and untracked files are written into the worktree as *uncommitted* changes
     // (never committed onto the branch). `base` is a private snapshot of the project as it is now
     // (committed + uncommitted) — only used to measure the agent's own changes and to merge three-way.
-    const head = await headCommit(this.projectRoot)
-    const base = await snapshotCommit(this.projectRoot, `baton base for ${agentName}`, head, exclude)
+    // a fork (`/fork`) starts from another agent's worktree as it is now: its branch tip, plus its
+    // uncommitted work as uncommitted changes; `base` stays the source's, so the fork's own diff
+    // (and its merge) is measured against the project exactly as the source's is
+    const src = seedFrom ? this.byAgent.get(seedFrom) : undefined
+    const seed = src?.mode === "worktree" && src.branch && existsSync(src.path) ? src : undefined
+    const head = seed ? await headCommit(seed.path) : await headCommit(this.projectRoot)
+    const base = seed?.base ?? (await snapshotCommit(this.projectRoot, `baton base for ${agentName}`, head, exclude))
+    const seedSnap = seed ? await snapshotCommit(seed.path, `baton fork of ${seed.agentName}`, head, seed.exclude) : undefined
     // a worktree folder deleted by hand stays registered ("missing but already registered worktree")
     await git(this.projectRoot, ["worktree", "prune"], { allowFail: true })
     if (head)
       await git(this.projectRoot, ["worktree", "add", "-q", "-b", branch, wtRoot, head], { timeoutMs: 600_000 }) // checks out every file
     else await git(this.projectRoot, ["worktree", "add", "-q", "--orphan", "-b", branch, wtRoot])
-    await checkoutPaths(wtRoot, base, await rawChanges(this.projectRoot, head ?? (await emptyTree(this.projectRoot)), base))
+    if (seed && seedSnap) await checkoutPaths(wtRoot, seedSnap, await rawChanges(seed.path, head ?? (await emptyTree(seed.path)), seedSnap))
+    else await checkoutPaths(wtRoot, base, await rawChanges(this.projectRoot, head ?? (await emptyTree(this.projectRoot)), base))
     // the agent works in the project's subdirectory of the worktree (monorepo package etc.)
     const { prefix } = await this.location()
     const path = prefix ? join(wtRoot, prefix.replace(/\/+$/, "")) : wtRoot
     mkdirSync(path, { recursive: true })
-    for (const l of exclude) {
-      const target = join(path, l)
-      if (existsSync(target)) continue
-      if (this.cfg.clone.includes(l) && (await cloneDir(join(this.projectRoot, l), target, { cwd: path, rel: l, projectRoot: this.projectRoot }))) continue
-      symlinkSync(join(this.projectRoot, l), target, lstatSync(join(this.projectRoot, l)).isDirectory() ? "dir" : "file")
-    }
+    // dependency folders (nested ones in workspaces too): copy-on-write clone, else install, else a link
+    for (const l of await provisionDeps(this.projectRoot, path, this.cfg)) if (!exclude.includes(l)) exclude.push(l)
     for (const f of this.cfg.copy) {
       const src = join(this.projectRoot, f)
       if (existsSync(src) && !existsSync(join(path, f))) {
@@ -294,39 +309,152 @@ export class WorkspaceManager {
     const root = loc?.cdup ? resolve(path, loc.cdup) : path
     const ws: Workspace = { agentId, agentName, mode: "worktree", path, root, branch, base, exclude, files: [], merged: false, ports: this.allocatePorts() }
     this.byAgent.set(agentId, ws)
+    // nested dependency folders (workspace packages) are linked/cloned too: find them before the first snapshot
+    excludesReady.set(
+      ws,
+      presentExcludes(path, [...this.cfg.link, ...this.cfg.copy])
+        .then((x) => {
+          for (const e of x) if (!ws.exclude.includes(e)) ws.exclude.push(e)
+        })
+        .catch(() => {}),
+    )
     return ws
+  }
+
+  /** Per agent: whether its worktree changed since the last snapshot (see refresh's `ifChanged`). */
+  private watchers = new Map<string, ChangeWatcher>()
+
+  /** Stop watching an agent's worktree (it is being removed). */
+  private unwatch(agentId: string): void {
+    this.watchers.get(agentId)?.close()
+    this.watchers.delete(agentId)
+  }
+
+  /** Worktrees being watched (tests). */
+  get watching(): string[] {
+    return [...this.watchers.keys()]
+  }
+
+  private watcherFor(ws: Workspace): ChangeWatcher {
+    for (const [id, w] of this.watchers)
+      if (this.byAgent.get(id)?.path !== w.path) {
+        w.close()
+        this.watchers.delete(id)
+      }
+    let w = this.watchers.get(ws.agentId)
+    if (!w) {
+      w = new ChangeWatcher(ws.path)
+      this.watchers.set(ws.agentId, w)
+    }
+    return w
   }
 
   /**
    * Recompute the agent's changes (files, +/-) and refresh its snapshot commit. `exact` skips the
    * stat-data fast path (every file is re-hashed): for snapshots whose content gets merged.
+   * `ifChanged`: skip it all when nothing in the worktree changed since the last snapshot (no git
+   * call at all) — for the refreshes that follow every tool call; merges, diffs and reviews leave
+   * it off and always look.
    */
-  async refresh(agentId: string, opts: { exact?: boolean } = {}): Promise<Workspace | undefined> {
+  async refresh(agentId: string, opts: { exact?: boolean; ifChanged?: boolean } = {}): Promise<Workspace | undefined> {
     const ws = this.byAgent.get(agentId)
     if (ws?.mode !== "worktree" || !ws.base || !existsSync(ws.path)) return ws
-    const tree = await snapshotTree(ws.path, ws.exclude, { seed: !opts.exact })
-    // nothing changed since the last refresh (same tree, same base): its stats and commit still hold
-    if (ws.snapshot && ws.tree === tree && snapshotBase.get(ws) === ws.base) return ws
-    ws.files = await diffStat(ws.path, ws.base, tree)
-    ws.snapshot = await commitTree(ws.path, tree, [ws.base], `baton snapshot ${ws.agentName}`)
-    snapshotBase.set(ws, ws.base)
-    ws.tree = tree
-    if (ws.files.length) ws.merged = false
-    return ws
+    // the dependency links/copies are in place before anything is snapshotted
+    await excludesReady.get(ws)
+    const watcher = this.watcherFor(ws)
+    // reset right before reading: a change from here on counts for the next refresh
+    const changed = watcher.take()
+    if (opts.ifChanged && !changed && ws.snapshot && snapshotBase.get(ws) === ws.base) return ws
+    try {
+      const base = ws.base
+      const tree = await snapshotTree(ws.path, ws.exclude, { seed: !opts.exact, keep: ws.base })
+      // nothing changed since the last refresh (same tree, same base): its stats and commit still hold
+      if (ws.snapshot && ws.tree === tree && snapshotBase.get(ws) === base) return ws
+      const stat = await diffStatBlobs(ws.path, base, tree)
+      ws.files = stat.files
+      snapshotBlobs.set(ws, stat.blobs)
+      ws.snapshot = await commitTree(ws.path, tree, [base], `baton snapshot ${ws.agentName}`)
+      snapshotBase.set(ws, base)
+      ws.tree = tree
+      if (ws.files.length) ws.merged = false
+      return ws
+    } catch (e) {
+      // not recorded: the next refresh must look again
+      watcher.touch()
+      throw e
+    }
+  }
+
+  /** Which of the agent's changed files don't exist in its base (new files). */
+  async addedFiles(agentId: string): Promise<Set<string>> {
+    const ws = this.byAgent.get(agentId)
+    if (ws?.mode !== "worktree" || !ws.base || !ws.tree) return new Set()
+    return addedPaths(ws.path, ws.base, ws.tree).catch(() => new Set<string>())
+  }
+
+  /** Directory of the nearest package.json at or above `dir` (relative to the project, never the project itself); "" when none. */
+  packageRootOf(agentId: string, dir: string): string {
+    const ws = this.byAgent.get(agentId)
+    if (!ws) return ""
+    for (let d = dir; d && d !== "."; d = dirname(d)) if (existsSync(join(ws.path, d, "package.json"))) return d
+    return ""
+  }
+
+  /**
+   * Conflict checks already made, per ordered pair: a pair is predicted again only when what it
+   * depends on changed (see pairKey). A failed check isn't kept.
+   */
+  private predictions = new Map<string, { key: string; result: { with: string; files: string[] } | undefined }>()
+  private overlaps = new Map<string, { key: string; result: Overlap }>()
+
+  /**
+   * What a pair's conflict check depends on. Same base: only the files both changed can conflict,
+   * so their contents on each side are enough — an edit elsewhere doesn't redo the check. Different
+   * bases: their whole snapshots (the other side's change is replayed onto mine first).
+   */
+  private pairKey(me: Workspace, other: Workspace, overlap: string[]): string | undefined {
+    if (me.base !== other.base) return `${me.base}|${other.base}|${me.snapshot}|${other.snapshot}`
+    const a = snapshotBlobs.get(me)
+    const b = snapshotBlobs.get(other)
+    if (!a || !b) return undefined
+    return `${me.base}|${[...overlap]
+      .sort()
+      .map((p) => `${p}:${a.get(p) ?? "?"}:${b.get(p) ?? "?"}`)
+      .join("|")}`
+  }
+
+  /** Cache entries of agents that are gone. */
+  private prunePairs(): void {
+    for (const map of [this.predictions, this.overlaps])
+      for (const k of map.keys()) {
+        const [a, b] = k.split("\0")
+        if (!this.byAgent.has(a as string) || !this.byAgent.has(b as string)) map.delete(k)
+      }
   }
 
   /** Conflicts between this agent's changes and every other worktree's (predicted with merge-tree). */
   async conflictsFor(agentId: string): Promise<{ with: string; files: string[] }[]> {
     const me = this.byAgent.get(agentId)
     if (!me?.snapshot || !me.base || !me.files.length) return []
+    this.prunePairs()
     const mine = new Set(me.files.map((f) => f.path))
     const out: { with: string; files: string[] }[] = []
     for (const other of this.byAgent.values()) {
       if (other.agentId === agentId || other.mode !== "worktree" || !other.snapshot || other.merged) continue
+      // only pairs whose changed files intersect can conflict
       const overlap = other.files.map((f) => f.path).filter((p) => mine.has(p))
       if (!overlap.length) continue
+      const pair = `${agentId}\0${other.agentId}`
+      const key = this.pairKey(me, other, overlap)
+      const known = key !== undefined ? this.predictions.get(pair) : undefined
+      if (known && known.key === key) {
+        if (known.result) out.push(known.result)
+        continue
+      }
       const r = await this.predict(me, other).catch(() => undefined)
-      if (r && !r.clean) out.push({ with: other.agentId, files: r.conflicts.length ? r.conflicts : overlap })
+      const result = r && !r.clean ? { with: other.agentId, files: r.conflicts.length ? r.conflicts : overlap } : undefined
+      if (r && key !== undefined) this.predictions.set(pair, { key, result })
+      if (result) out.push(result)
     }
     return out
   }
@@ -363,6 +491,19 @@ export class WorkspaceManager {
     const other = this.byAgent.get(otherId)
     const out: Overlap = { lines: 0, files: [] }
     if (!me?.snapshot || !me.base || !other?.snapshot) return out
+    const pair = `${agentId}\0${otherId}`
+    const pk = this.pairKey(me, other, files)
+    const key = pk === undefined ? undefined : `${pk}#${[...files].sort().join("\0")}`
+    const known = this.overlaps.get(pair)
+    if (key !== undefined && known?.key === key) return known.result
+    const result = await this.computeOverlap(me, other, files)
+    if (key !== undefined) this.overlaps.set(pair, { key, result })
+    return result
+  }
+
+  private async computeOverlap(me: Workspace, other: Workspace, files: string[]): Promise<Overlap> {
+    const out: Overlap = { lines: 0, files: [] }
+    if (!me.snapshot) return out
     const { base, theirs } = await this.sides(me, other)
     for (const path of files) {
       const [a, b] = await Promise.all([diffHunks(this.projectRoot, base, me.snapshot, path), diffHunks(this.projectRoot, base, theirs, path)])
@@ -450,9 +591,9 @@ export class WorkspaceManager {
       const tree = ws.tree
       if (this.cfg.verify) {
         opts.onStage?.("verifying")
-        const r = await runShell(this.cfg.verify, ws.path, 900_000)
+        const r = await this.verifyRunner(this.cfg.verify, ws.path, 900_000)
         if (r.code !== 0) return { status: "failed", files: ws.files, detail: `verify \`${this.cfg.verify}\` failed:\n${tail(r.output)}` }
-        const after = await snapshotTree(ws.path, ws.exclude, { seed: false })
+        const after = await snapshotTree(ws.path, ws.exclude, { seed: false, keep: ws.base })
         if (after !== tree) return { status: "failed", files: ws.files, detail: "workspace changed during verify (agent still editing?); retry the merge" }
       }
       const wtRoot = ws.root ?? ws.path
@@ -559,7 +700,7 @@ export class WorkspaceManager {
    * Undo the most recent merge (optionally: the most recent of one agent). Three-way, so edits
    * made after the merge are kept. The agent's changes become unmerged again in its worktree.
    */
-  undoMerge(agentId?: string): Promise<{ ok: boolean; agentName?: string; files: string[]; detail?: string; after?: string }> {
+  undoMerge(agentId?: string): Promise<{ ok: boolean; agentId?: string; agentName?: string; files: string[]; detail?: string; after?: string }> {
     const run = async () => {
       const idx = agentId ? this.history.map((h) => h.agentId).lastIndexOf(agentId) : this.history.length - 1
       const h = this.history[idx]
@@ -591,7 +732,15 @@ export class WorkspaceManager {
         ws.merged = false
         await this.pin(ws)
       }
-      return { ok: true, agentName: h.agentName, files: h.files.map((f) => f.path), after: h.after }
+      return {
+        ok: true,
+        agentId: h.agentId,
+        agentName: h.agentName,
+        files: h.files.map((f) => f.path),
+        after: h.after,
+        // the worker was stopped (and its worktree cleaned up) after the merge: the project is back, there is no worktree to hand the change back to
+        ...(ws ? {} : { detail: `${h.agentName} is no longer running, so its changes are gone from the project and not kept in a worktree` }),
+      }
     }
     const p = this.queue.then(run, run)
     this.queue = p.catch(() => {})
@@ -705,6 +854,7 @@ export class WorkspaceManager {
   async discard(agentId: string): Promise<void> {
     const ws = this.byAgent.get(agentId)
     this.byAgent.delete(agentId)
+    this.unwatch(agentId)
     if (ws?.mode !== "worktree") return
     const wtRoot = ws.root ?? ws.path
     await git(this.projectRoot, ["worktree", "remove", "--force", wtRoot], { allowFail: true })
@@ -720,12 +870,15 @@ export class WorkspaceManager {
   async remove(agentId: string): Promise<{ kept: boolean; reason?: string }> {
     const ws = this.byAgent.get(agentId)
     this.byAgent.delete(agentId)
+    // before the folder goes: an open watch handle can keep it from being deleted (Windows)
+    this.unwatch(agentId)
     if (ws?.mode !== "worktree") return { kept: false }
     let hasChanges = false
     if (this.cfg.cleanup === "never") return { kept: true, reason: "cleanup = never" }
     try {
-      if (this.cfg.cleanup === "merged" && existsSync(ws.path) && ws.base) {
-        const tree = await snapshotTree(ws.path, ws.exclude, { seed: false }) // deciding whether work may be thrown away
+      if (existsSync(ws.path) && ws.base) {
+        await excludesReady.get(ws)
+        const tree = await snapshotTree(ws.path, ws.exclude, { seed: false, keep: ws.base }) // deciding whether work may be thrown away
         hasChanges = (await diffStat(ws.path, ws.base, tree)).length > 0
       }
     } catch (e) {
@@ -735,9 +888,22 @@ export class WorkspaceManager {
       const why = msg.trim().split("\n").filter(Boolean).at(-1) ?? msg
       return { kept: true, reason: `couldn't check ${ws.path} for unmerged work, so it was kept (branch ${ws.branch}): ${why}` }
     }
-    if (this.cfg.cleanup === "merged" && hasChanges) return { kept: true, reason: `unmerged changes kept in ${ws.path} (branch ${ws.branch})` }
+    // the folder goes either way; unmerged work is first committed to the branch (resume restores it)
     const wtRoot = ws.root ?? ws.path
-    await git(this.projectRoot, ["worktree", "remove", "--force", wtRoot], { allowFail: true })
+    // the folder is gone already (deleted by hand): nothing to check it with, so the branch decides
+    const missing = !existsSync(wtRoot)
+    const r = await retireWorktree(this.projectRoot, wtRoot, { dir: ws.path, exclude: ws.exclude, name: ws.agentName })
+    if (!r.removed) return { kept: true, reason: `${ws.agentName}'s worktree ${wtRoot}: ${r.reason}` }
+    // what was saved is exactly what the branch holds now: it stays unless it is nothing but the base
+    // (the uncommitted files the agent started with); judged on the saved commit, so a late write is never lost
+    if (r.saved && !hasChanges && ws.base) hasChanges = await savedWorkStays(this.projectRoot, ws.base, r.saved)
+    if (hasChanges || (r.saved && !ws.base))
+      return { kept: false, reason: `unmerged work saved on branch ${ws.branch} (worktree folder deleted; resuming the run restores it)` }
+    // the folder was gone already, or the branch tip is work saved by an earlier attempt: the branch decides
+    if (ws.branch && (missing || (!r.saved && (await isWip(this.projectRoot, `refs/heads/${ws.branch}`))))) {
+      const v = await branchVerdict(this.projectRoot, ws.branch, ws.base)
+      if (!v.merged) return { kept: false, reason: `branch ${ws.branch} kept: ${v.reason}` }
+    }
     if (ws.branch) {
       await git(this.projectRoot, ["branch", "-D", ws.branch], { allowFail: true })
       await git(this.projectRoot, ["update-ref", "-d", pinRef(ws.branch)], { allowFail: true })
@@ -747,6 +913,16 @@ export class WorkspaceManager {
     } catch {}
     return { kept: false }
   }
+}
+
+/**
+ * After a worktree was saved (`baton wip:` commit `saved`): must its branch stay? Yes unless the
+ * saved tree is exactly the agent's base (only the uncommitted files it started with). Judged on
+ * the commit itself, so work written after any earlier check is never deleted; unknown → stays.
+ */
+export async function savedWorkStays(cwd: string, base: string, saved: string): Promise<boolean> {
+  const own = await diffStat(cwd, base, saved).catch(() => undefined)
+  return own === undefined || own.length > 0
 }
 
 export function runShell(cmd: string, cwd: string, timeoutMs: number): Promise<{ code: number; output: string }> {
@@ -778,52 +954,4 @@ async function run(argv: string[], cwd: string, timeoutMs: number): Promise<{ co
   return { code: r.timedOut ? -1 : (r.code ?? -1), output: `${r.stdout}${r.stderr}${note}` }
 }
 
-type Runner = (argv: string[], cwd: string, timeoutMs: number) => Promise<{ code: number }>
-
-/**
- * A real per-worktree copy of a dependency folder (bundlers like Turbopack reject a node_modules
- * symlink that points outside the worktree, and `bun add` in a worker must not touch your
- * checkout): copy-on-write clone first, then the project's package manager, then (windows) a plain copy;
- * false → symlink it.
- * `rel` is the folder's path inside the worktree directory `cwd`.
- */
-export async function cloneDir(
-  src: string,
-  dst: string,
-  o: { cwd: string; rel: string; projectRoot: string; platform?: NodeJS.Platform; runner?: Runner },
-): Promise<boolean> {
-  if (!lstatSync(src).isDirectory()) return false
-  const exec: Runner = (argv, cwd, ms) => (o.runner ?? run)(argv, cwd, ms).catch(() => ({ code: -1 })) // missing binary → just a failure
-  const platform = o.platform ?? process.platform
-  const cp = platform === "darwin" ? ["cp", "-c", "-R", src, dst] : platform === "linux" ? ["cp", "--reflink=auto", "-R", src, dst] : undefined
-  if (cp && (await exec(cp, o.cwd, 600_000)).code === 0) return true
-  rmSync(dst, { recursive: true, force: true }) // a half-done copy
-  if (basename(o.rel) !== "node_modules") return false
-  const pkgDir = join(o.cwd, dirname(o.rel))
-  const install = installCommand(o.projectRoot, pkgDir)
-  if (install && (await exec(install, pkgDir, 600_000)).code === 0 && existsSync(dst)) return true
-  rmSync(dst, { recursive: true, force: true })
-  // windows has no copy-on-write cp, and a symlink there needs admin rights: a plain copy instead
-  if (platform === "win32" && !o.runner) {
-    try {
-      cpSync(src, dst, { recursive: true, verbatimSymlinks: true })
-      return true
-    } catch {
-      rmSync(dst, { recursive: true, force: true })
-    }
-  }
-  return false
-}
-
-/** Install command for the package in `pkgDir`, picked by the lockfile found there or at the project root. */
-export function installCommand(projectRoot: string, pkgDir: string): string[] | undefined {
-  if (!existsSync(join(pkgDir, "package.json"))) return undefined
-  for (const dir of [pkgDir, projectRoot]) {
-    const has = (f: string) => existsSync(join(dir, f))
-    if (has("bun.lock") || has("bun.lockb")) return ["bun", "install"]
-    if (has("pnpm-lock.yaml")) return ["pnpm", "install"]
-    if (has("yarn.lock")) return ["yarn", "install"]
-    if (has("package-lock.json") || has("npm-shrinkwrap.json")) return ["npm", "install"]
-  }
-  return undefined
-}
+export { cloneDir, installCommand } from "./deps.ts"

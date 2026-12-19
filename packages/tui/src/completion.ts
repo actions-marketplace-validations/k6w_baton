@@ -1,10 +1,12 @@
 /** Input completion: @mentions, /commands and their arguments. */
-import { type BatonConfig, BUILTIN_LAYOUT_PRESETS, FEATURES, layoutPresetNames, loadRoles, type RunState } from "@batonsh/kernel"
+import { type BatonConfig, BUILTIN_LAYOUT_PRESETS, FEATURES, layoutPresetNames, listStyles, loadRoles, type RunState } from "@batonsh/kernel"
 import type { BatonClient } from "@batonsh/sdk"
 import { FRAME_STYLES, listThemes, STYLES } from "@batonsh/themes"
+import { detectedAgents } from "./agents.ts"
 import { fileIndexFor, formatBytes } from "./file-index.ts"
 import { fuzzyFilter } from "./fuzzy.ts"
-import { modelDetailFor, modelsFor } from "./models.ts"
+import { customCommandOptions } from "./inapp.ts"
+import { effortLevelsFor, modelDetailFor, modelsFor } from "./models.ts"
 
 export interface Completion {
   /** Full input value after accepting. */
@@ -22,7 +24,10 @@ function ranked<T extends { v: string }>(options: T[], q: string, offset = 0): (
 
 export const LOCAL_COMMANDS: Record<string, string> = {
   theme: "/theme <name> — switch theme (ctrl+t for the picker)",
-  style: "/style <classic|modern|minimal|accent|tabs|neon|retro|zen|paper|glass|brutalist> — the look (shapes, not colors)",
+  style:
+    "/style <classic|modern|…> — the look (shapes, not colors) · /style <concise|explanatory|review-only|yours> [agent] — how an agent answers · /style off",
+  memory: "/memory [add <text> | edit | show [file]] — the instruction files agents read (AGENTS.md, CLAUDE.md, GEMINI.md); edit opens AGENTS.md in $EDITOR",
+  login: "/login [agent] — sign in to an agent with its own login (the app steps aside for it)",
   background: "/background <theme|terminal> — paint the theme background or keep your terminal's",
   frame: "/frame <line|tab|bar|minimal|accent> — how panes are framed",
   layout: "/layout <preset|grid|list|swarm|wide> · /layout save <name> · /layout delete <name>",
@@ -31,6 +36,7 @@ export const LOCAL_COMMANDS: Record<string, string> = {
   look: "/look <native|unified>",
   bus: "/bus — toggle the bus pane",
   thoughts: "/thoughts — toggle agent reasoning",
+  streamer: "/streamer [on|off] — streamer mode: mask secrets, emails, IPs, phone numbers and your paths on screen; hide share links",
   zoom: "/zoom <agent>",
   help: "/help — keyboard shortcuts",
   settings: "/settings — every setting, live",
@@ -38,13 +44,18 @@ export const LOCAL_COMMANDS: Record<string, string> = {
   history: "/history — past runs: resume (with their conversations), export",
   resume: "/resume — pick a past run to continue (same as /history)",
   costs: "/costs — spend per agent, tier and vendor",
+  clean: "/clean [dry] — free disk: left-over worktrees, merged branches, old artifacts",
   budget: "/budget [usd] — spent and left; with an amount, set (or raise) the run budget for this run",
   timeline: "/timeline — the team on a timeline: turns, tools, approvals, messages, merges (alt+l)",
   talk: "/talk [agent] — conversations between agents, unanswered requests first (alt+c)",
   result: "/result [agent] — a worker's full result (the card shows its head and tail; alt+o)",
   radar: "/radar — conflict radar: files by agent, red where worktrees collide (alt+r)",
+  processes: "/processes [agent] — same as /ps",
+  ps: "/ps [agent] — what each agent has running: pid, command, memory, cpu, age, port; k ends one",
   mem: "/mem — memory per agent: RAM, biggest processes, sleep / end / stop (alt+m)",
   planmd: "/planmd — the team's PLAN: the living doc every agent reads and updates (alt+n; e edits it in $EDITOR)",
+  permissions:
+    "/permissions — approval rules with where each comes from (session · user · project): browse, add, delete · /permissions add|remove|allow … from the box",
   learned: "/learned — rules the team learned from your corrections, with where each came from; u undoes one",
   takeover: "/takeover <agent> — drive a worker in its own CLI; ctrl+] hands it back (T on a card)",
   handback: "/handback [agent|all] — give a taken-over worker back to Baton (when its take-over window is gone)",
@@ -60,23 +71,34 @@ export const LOCAL_COMMANDS: Record<string, string> = {
   vim: "/vim [on|off] — vim normal/insert modes in the message box",
   focus: "/focus [minutes] — do not disturb: only approvals and errors get through (default 25)",
   move: "/move [folder] [--merge|--stop] — move this session to another folder (wrong project?); the lead, its queue and the plan come along",
-  quit: "/quit — leave (agents keep running)",
+  quit: "/quit — leave and stop all agents (same as ctrl+c twice)",
+  detach: "/detach — leave, but keep the team working in the background (baton re-attaches)",
   shutdown: "/shutdown — stop the daemon and all agents",
 }
 
 export const REMOTE_COMMANDS: Record<string, string> = {
-  spawn: "/spawn [role] [adapter] [count] [label…] — a tester, a reviewer, 3 codex agents…",
+  spawn: "/spawn [role] [adapter] [count] [label…] [--plan] — a tester, a reviewer, 3 codex agents… (--plan: it plans first, you approve)",
   roles: "/roles — what workers can be: tester, reviewer, debugger, … and yours",
   skills: "/skills [add <git url | owner/repo> · confirm · cancel · remove <name>] — skills workers can load, and where they came from",
   notes: "/notes [add <text>] — what the team learned about this project",
   team: "/team <name> [task] — start a saved team ([teams] in the config)",
   features: "/features [name on|off] — switch roles, skills, acceptance checks, team notes",
+  doctor: "/doctor — check terminal, agents, sign-ins and config",
+  init: "/init — set this project up (AGENTS.md, .baton/config.toml); never overwrites",
+  commands: "/commands — your custom slash commands (.baton/commands/*.md, ~/.config/baton/commands, .claude/commands)",
+  new: "/new [force] — end this chat, start an empty one (the old one stays in /history)",
+  hooks: "/hooks — list the active user hooks with source and last result",
   kill: "/kill <name|all>",
+  btw: "/btw [@agent] <question> — ask the lead's (or an agent's) context on the side; it keeps working and never sees it (alt+b reopens)",
+  mcp: "/mcp [add <name> <command…|url> · remove|enable|disable <name>] — your MCP servers for every agent, with status",
   interrupt: "/interrupt <name|all>",
   mode: "/mode <orchestrator|…>",
   autonomy: "/autonomy <normal|ask|auto|yolo> — how freely every agent acts (shift+tab)",
   yolo: "/yolo — toggle YOLO: no prompts, no sandbox, every agent",
-  model: "/model <agent> <model> — the agent's models are suggested",
+  model: "/model <agent|orchestrator> <model> — the agent's models are suggested (the lead can be set before its first prompt)",
+  compact: "/compact <agent|orchestrator> [instructions] — summarise its conversation to free context (agents that support it)",
+  clear: "/clear <agent|orchestrator> — fresh context: same agent, worktree and task, conversation dropped",
+  effort: "/effort <agent|orchestrator> <level> — reasoning effort (low … max) for agents that support it; the lead can be set before its first prompt",
   label: "/label <agent> <text>",
   rename: "/rename <agent> <new-name>",
   agents: "/agents — installed adapters + auth",
@@ -84,9 +106,10 @@ export const REMOTE_COMMANDS: Record<string, string> = {
   merge: "/merge <agent|all> — land worktree changes",
   sync: "/sync <agent>",
   undo: "/undo [agent] — undo the last merge",
+  rewind: "/rewind <agent> [turn|undo] [force] — list an agent's turns, or restore its files to before one",
   review: "/review <agent> [reviewer]",
   diff: "/diff <agent>",
-  plan: "/plan approve|reject [notes] · /plan show|note <text>|export [--force] — the team's PLAN",
+  plan: "/plan approve|reject [notes] · /plan show|note <text>|export [--force] — the team's PLAN · /plan <agent> on|off|approve|changes <notes> — plan mode",
   spec: "/spec <task> — spec + failing tests first · /spec approve · /spec changes <notes>",
   recipe: "/recipe <name> <task> — proven workflows",
   approve: "/approve [all]",
@@ -125,6 +148,13 @@ const KNOWN_ADAPTERS = [
   "mock",
 ]
 
+/** Adapters /spawn can start: the installed ones (before detection arrives, the well-known ones). Never mock. */
+function installedAdapters(client?: BatonClient): { v: string; d: string }[] {
+  const found = detectedAgents(client)
+  if (!found.length) return KNOWN_ADAPTERS.filter((v) => v !== "mock").map((v) => ({ v, d: "adapter" }))
+  return found.filter((a) => a.installed && a.id !== "mock").map((a) => ({ v: a.id, d: a.auth === "missing" ? "adapter · signed out" : "adapter" }))
+}
+
 let themeNames: string[] | undefined
 
 export function completions(input: string, run: RunState, config: BatonConfig, client?: BatonClient): Completion[] {
@@ -134,29 +164,52 @@ export function completions(input: string, run: RunState, config: BatonConfig, c
   if (mdl) {
     const [, who = "", q = ""] = mdl
     const a = [...run.agents.values()].find((x) => x.name.toLowerCase() === who.toLowerCase())
-    const current = a?.model
+    // before the first prompt there is no lead yet: offer the configured lead's models, the pending pick as current
+    const lead = !a && /^(orchestrator|lead)$/i.test(who)
+    const adapter = lead ? config.orchestrator.agent : a?.adapter
+    const current = lead ? (run.leadModel ?? config.orchestrator.model) : a?.model
     return ranked(
-      modelsFor(client, a?.adapter).map((v) => ({ v })),
+      modelsFor(client, adapter).map((v) => ({ v })),
       q,
     )
       .filter((o) => o.v !== q)
       .slice(0, 12)
       .map(({ v: m, hits }) => {
-        const d = modelDetailFor(client, a?.adapter, m)
+        const d = modelDetailFor(client, adapter, m)
         const about = [d?.displayName && d.displayName !== m ? d.displayName : "", d?.efforts?.length ? `effort ${d.efforts.join("/")}` : ""]
           .filter(Boolean)
           .join(" · ")
-        return { replace: `/model ${who} ${m}`, label: m, detail: m === current ? "current" : about || (a?.adapter ?? ""), hits }
+        return { replace: `/model ${who} ${m}`, label: m, detail: m === current ? "current" : about || (adapter ?? ""), hits }
       })
   }
+  // /effort <agent> <level>: the levels that agent supports
+  const eff = /^\/effort\s+(\S+)\s+(\S*)$/.exec(input)
+  if (eff) {
+    const [, who = "", q = ""] = eff
+    const a = [...run.agents.values()].find((x) => x.name.toLowerCase() === who.toLowerCase())
+    const lead = !a && /^(orchestrator|lead)$/i.test(who)
+    const orch = lead && run.orchestratorId ? run.agents.get(run.orchestratorId) : undefined
+    const target = orch ?? a
+    const adapter = target ? target.adapter : lead ? config.orchestrator.agent : undefined
+    const model = target ? target.model : lead ? (run.leadModel ?? config.orchestrator.model) : undefined
+    const current = target ? target.effort : lead ? (run.leadEffort ?? config.orchestrator.effort) : undefined
+    const levels = effortLevelsFor(client, adapter, model)
+    if (!levels.length) return adapter ? [{ replace: input, label: "not supported", detail: `${adapter} has no effort setting`, hits: [] }] : []
+    return levels
+      .filter((l) => l.startsWith(q.toLowerCase()) && l !== q)
+      .map((l) => ({ replace: `/effort ${who} ${l}`, label: l, detail: l === current ? "current" : (adapter ?? ""), hits: [] }))
+  }
   // /command
-  const cmd = /^\/(\w*)$/.exec(input)
+  const cmd = /^\/([\w-]*)$/.exec(input)
   if (cmd) {
     const q = (cmd[1] ?? "").toLowerCase()
-    const all = Object.entries({ ...REMOTE_COMMANDS, ...LOCAL_COMMANDS }).map(([v, d]) => ({ v, d }))
+    const builtin = { ...REMOTE_COMMANDS, ...LOCAL_COMMANDS }
+    // custom commands (markdown files) never shadow a built-in
+    const custom = customCommandOptions(run.projectRoot).filter((o) => !(o.v in builtin))
+    const all = [...Object.entries(builtin).map(([v, d]) => ({ v, d })), ...custom]
     return ranked(all, q, 1).map((o) => ({ replace: `/${o.v} `, label: `/${o.v}`, detail: o.d.replace(/^\/\S+\s*/, ""), hits: o.hits }))
   }
-  const arg = /^\/(\w+)\s+(\S*)$/.exec(input)
+  const arg = /^\/([\w-]+)\s+(\S*)$/.exec(input)
   if (arg) {
     const [, c, q = ""] = arg
     let options: { v: string; d: string }[] = []
@@ -170,22 +223,39 @@ export function completions(input: string, run: RunState, config: BatonConfig, c
             d: `role · ${r.description}`,
           })),
           ...Object.keys(config.agents).map((k) => ({ v: k, d: `profile → ${config.agents[k]?.adapter}` })),
-          ...KNOWN_ADAPTERS.map((v) => ({ v, d: "adapter" })),
+          ...installedAdapters(client),
         ]
+        break
+      case "compact":
+      case "clear":
+        options = agents()
         break
       case "kill":
       case "interrupt":
         options = [{ v: "all", d: "every agent" }, ...agents()]
         break
+      case "btw":
+        // a side question to that agent's context (default: the lead)
+        options = agents().map((a) => ({ v: `@${a.v}`, d: `ask ${a.v}'s context · ${a.d}` }))
+        break
+      case "mcp":
+        options = MCP_SUBCOMMANDS
+        break
       case "features":
         options = FEATURES.map((f) => ({ v: f.key, d: `${config.features?.[f.key] ? "on" : "off"} · ${f.what}` }))
         break
       case "model":
+        options = [...(run.orchestratorId ? [] : [{ v: "orchestrator", d: `the lead, before its first prompt · ${config.orchestrator.agent}` }]), ...agents()]
+        break
+      case "effort":
+        options = [...(run.orchestratorId ? [] : [{ v: "orchestrator", d: `the lead, before its first prompt · ${config.orchestrator.agent}` }]), ...agents()]
+        break
       case "label":
       case "rename":
       case "zoom":
       case "sync":
       case "undo":
+      case "rewind":
       case "review":
       case "diff":
         options = agents()
@@ -221,6 +291,16 @@ export function completions(input: string, run: RunState, config: BatonConfig, c
           { v: "note", d: "add a line to the team's PLAN log" },
           { v: "show", d: "print the team's PLAN" },
           { v: "export", d: "write the team's PLAN to PLAN.md in the project (--force overwrites yours)" },
+          // /plan <agent> on|off|approve|changes: that agent's plan mode
+          ...agents().map((a) => ({ v: a.v, d: `plan mode: /plan ${a.v} on|off|approve|changes <notes>` })),
+        ]
+        break
+      case "permissions":
+        options = [
+          { v: "list", d: "every rule, in the order they're tried" },
+          { v: "add", d: "allow|deny|ask [kind,…] [@agent] [regex] [--project|--user]" },
+          { v: "remove", d: "<id> (s1, u2, p1 …)" },
+          { v: "allow", d: "<request> [--project] — approve it and keep allowing ones like it" },
         ]
         break
       case "theme":
@@ -249,7 +329,12 @@ export function completions(input: string, run: RunState, config: BatonConfig, c
         options = ["native", "unified"].map((v) => ({ v, d: "" }))
         break
       case "style":
-        options = STYLES.map((s) => ({ v: s.name, d: s.description }))
+        options = [
+          ...STYLES.map((s) => ({ v: s.name, d: `look · ${s.description}` })),
+          ...listStyles(config.styles).map((s) => ({ v: s.name, d: `answers · ${s.description}` })),
+          { v: "off", d: "no output style for the lead (/style off <agent> for one agent)" },
+          { v: "list", d: "output styles and who uses which" },
+        ]
         break
       case "background":
         options = [
@@ -267,6 +352,9 @@ export function completions(input: string, run: RunState, config: BatonConfig, c
           { v: "auto", d: "agents act; destructive commands ask" },
           { v: "yolo", d: "no prompts, no sandbox" },
         ]
+        break
+      case "new":
+        options = [{ v: "force", d: "leave even though agents have unmerged changes" }]
         break
       case "pr":
         options = [{ v: "confirm", d: "push a baton/… branch and open the pull request" }]
@@ -355,3 +443,12 @@ export function quoteLeadingFiles(text: string, files: string[]): string {
   }
   return head + rest
 }
+
+const MCP_SUBCOMMANDS = [
+  { v: "add", d: "add <name> [--project] [--env K=V] [--header 'K: V'] <command…|url>" },
+  { v: "remove", d: "remove <name> — from Baton's config" },
+  { v: "enable", d: "enable <name>" },
+  { v: "disable", d: "disable <name> — imported ones too (.mcp.json, ~/.claude.json)" },
+  { v: "check", d: "check — connect to each server now: status and tool count" },
+  { v: "auth", d: "auth <name> — how to sign a server in" },
+]

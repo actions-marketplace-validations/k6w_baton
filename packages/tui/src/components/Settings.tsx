@@ -25,35 +25,20 @@ import type { InputRenderable } from "@opentui/core"
 import { useKeyboard, useTerminalDimensions } from "@opentui/solid"
 import { createMemo, createSignal, Show } from "solid-js"
 import { agentLook } from "../agent-style.ts"
+import { type AgentOption, agentNoteTone, agentOptions, detectedAgents } from "../agents.ts"
 import { useUi } from "../context.ts"
 import { type CommandDef, keyString } from "../keymap.ts"
 import { presetNames } from "../layout-presets.ts"
 import { clip, type Line, type Seg, width as sw, wrap } from "../lines.ts"
-import { modelsFor } from "../models.ts"
+import { effortLevelsFor, modelsFor } from "../models.ts"
 import { playSound, SOUND_KINDS } from "../sound.ts"
 import { PREF_KEYS, type Prefs } from "../state.ts"
+import { maskRef } from "../ui/mask-input.ts"
 import { toStyled } from "../ui/styled.ts"
 import { Txt } from "../ui/Txt.tsx"
 import { choice, keycap, slider, swatch, toggle } from "../ui/widgets.ts"
 import { Modal } from "./Overlays.tsx"
 
-const ADAPTERS = [
-  "claude",
-  "codex",
-  "opencode",
-  "gemini",
-  "cursor",
-  "copilot",
-  "goose",
-  "qwen",
-  "kiro",
-  "droid",
-  "cline",
-  "amp",
-  "claude-cli",
-  "opencode-acp",
-  "mock",
-]
 const PREFS = new Set<string>(PREF_KEYS)
 
 type Scope = "project" | "global"
@@ -234,6 +219,12 @@ export function SettingsOverlay(props: { onClose: () => void; applyTheme: (name:
     ui.toast(`${s.label}: ${formatValue(v ?? getPath(loaded().config, s.key))} → ${scope()} config`)
   }
 
+  /** The agents an adapter setting can take: installed ones, the current value, and "auto" where allowed. */
+  const pickable = (s: Pick<SettingDef, "type" | "key">): AgentOption[] => {
+    const cur = String(getPath(loaded().config, s.key) ?? "")
+    return agentOptions(detectedAgents(ui.client), cur, { auto: s.type.kind === "adapter" && s.type.auto })
+  }
+
   const cycle = (s: SettingDef, dir: 1 | -1) => {
     const v = value(s)
     const t = s.type
@@ -249,15 +240,31 @@ export function SettingsOverlay(props: { onClose: () => void; applyTheme: (name:
         return write(s, step(STYLES.map((x) => x.name)))
       case "layout":
         return write(s, step(presetNames(ui)))
-      case "adapter":
-        return write(s, step(ADAPTERS))
+      case "adapter": {
+        // only agents installed here (the daemon detects them), plus the current value
+        const ids = pickable(s).map((o) => o.id)
+        const cur = String(v ?? "") // unset = auto = ""
+        return write(s, ids[(ids.indexOf(cur) + dir + ids.length) % ids.length] || undefined)
+      }
       case "model": {
         // "" = the agent's default; a typed name that isn't in the list still cycles from the start
+        if (!getPath(loaded().config, t.adapterKey)) return ui.toast("pick a reviewer agent first: the model applies only to a chosen agent, not auto", "info")
         const opts = ["", ...modelsFor(ui.client, String(getPath(loaded().config, t.adapterKey) ?? ""))]
         const i = opts.indexOf((v as string | undefined) ?? "")
         const next = opts[(i + dir + opts.length) % opts.length]
         if (opts.length === 1) return ui.toast("this agent doesn't list its models: enter to type one", "info")
         return write(s, next || undefined)
+      }
+      case "effort": {
+        // "" = the agent's default; levels come from the chosen agent (and its model)
+        const adapter = String(getPath(loaded().config, t.adapterKey) ?? "")
+        if (!adapter) return ui.toast("pick an agent first: effort levels belong to the chosen agent, not auto", "info")
+        const model = t.modelKey ? (getPath(loaded().config, t.modelKey) as string | undefined) : undefined
+        const levels = effortLevelsFor(ui.client, adapter, model)
+        if (!levels.length) return ui.toast(`not supported by ${adapter}: it has no effort setting`, "info")
+        const opts = ["", ...levels]
+        const i = opts.indexOf((v as string | undefined) ?? "")
+        return write(s, opts[(i + dir + opts.length) % opts.length] || undefined)
       }
       case "number": {
         const n = typeof v === "number" ? v : (t.min ?? 0)
@@ -288,7 +295,7 @@ export function SettingsOverlay(props: { onClose: () => void; applyTheme: (name:
       return write(s, items)
     }
     if (text === "" && (t.kind !== "string" || t.optional)) return write(s, undefined)
-    if (t.kind === "model" && text === "") return write(s, undefined)
+    if ((t.kind === "model" || t.kind === "effort") && text === "") return write(s, undefined)
     write(s, text)
   }
 
@@ -302,7 +309,8 @@ export function SettingsOverlay(props: { onClose: () => void; applyTheme: (name:
     } else if (s.type.kind === "layout") {
       props.onClose()
       ui.setOverlay("layouts")
-    } else if (s.type.kind === "string" || s.type.kind === "number" || s.type.kind === "list" || s.type.kind === "model") setTimeout(() => setEditing(s), 0)
+    } else if (s.type.kind === "string" || s.type.kind === "number" || s.type.kind === "list" || s.type.kind === "model" || s.type.kind === "effort")
+      setTimeout(() => setEditing(s), 0)
     else cycle(s, 1)
   }
 
@@ -315,7 +323,8 @@ export function SettingsOverlay(props: { onClose: () => void; applyTheme: (name:
       if (k.name === "escape") setEditing(null)
       return
     }
-    if (filter() !== null && k.name !== "escape" && k.name !== "up" && k.name !== "down" && k.name !== "return" && k.name !== "enter") return
+    // searching: the box takes the typing, and its onSubmit acts on Enter (handling it here too stepped twice)
+    if (filter() !== null && k.name !== "escape" && k.name !== "up" && k.name !== "down") return
     const ks = keyString(k)
     const n = visible().length
     if (k.name === "escape") {
@@ -378,7 +387,8 @@ export function SettingsOverlay(props: { onClose: () => void; applyTheme: (name:
         s.type.kind === "adapter" ||
         s.type.kind === "style" ||
         s.type.kind === "layout" ||
-        s.type.kind === "model")
+        s.type.kind === "model" ||
+        s.type.kind === "effort")
     )
       cycle(s, -1)
     else if (k.name === "left" || ks === "h") setPane("sections")
@@ -437,6 +447,8 @@ export function SettingsOverlay(props: { onClose: () => void; applyTheme: (name:
     const t = ui.theme()
     const v = value(s)
     const ty = s.type
+    // streamer mode: a webhook URL or a command can carry a token
+    if (s.sensitive && ui.prefs.streamer && v) return [{ text: "hidden in streamer mode", fg: t.warning }]
     switch (ty.kind) {
       case "bool":
         return toggle(t, !!v, active)
@@ -473,10 +485,20 @@ export function SettingsOverlay(props: { onClose: () => void; applyTheme: (name:
         ]
       }
       case "adapter": {
-        const look = agentLook(ui, { adapter: String(v), name: String(v) })
+        const id = String(v ?? "")
+        if (!id)
+          return [
+            { text: "auto", fg: t.textSubtle, italic: true },
+            { text: "  a different vendor than the author", fg: t.textSubtle },
+          ]
+        const look = agentLook(ui, { adapter: id, name: id })
+        const note = detectedAgents(ui.client).length ? pickable(s).find((o) => o.id === id)?.note : undefined
+        // not installed: neutral (muted, hollow glyph), never an error
+        const missing = note === "not installed"
         return [
-          { text: `${look.glyph} `, fg: look.color, bold: true },
-          { text: String(v), fg: t.accent, bold: active },
+          { text: `${missing ? "○" : look.glyph} `, fg: missing ? t.textMuted : look.color, bold: !missing },
+          { text: id, fg: missing ? t.textMuted : t.accent, bold: active },
+          ...(note ? [{ text: `  ${note}`, fg: agentNoteTone(note) === "warning" ? t.warning : t.textMuted }] : []),
         ]
       }
       case "list": {
@@ -630,14 +652,31 @@ export function SettingsOverlay(props: { onClose: () => void; applyTheme: (name:
         .slice(0, s.type.kind === "model" ? 2 : 3)
         .map((l) => ({ segs: [{ text: l, fg: t.textMuted }] })),
       ...(s.type.kind === "model" ? [modelLine(s.type.adapterKey)] : []),
+      ...(s.type.kind === "effort" ? [effortLine(s.type.adapterKey, s.type.modelKey)] : []),
     ]
   })
+
+  /** "claude supports: low, medium, …" (or "not supported by codex") under an effort setting. */
+  const effortLine = (adapterKey: string, modelKey?: string): Line => {
+    const t = ui.theme()
+    const adapter = String(getPath(loaded().config, adapterKey) ?? "")
+    if (!adapter) return { segs: [{ text: "applies once an agent is chosen above (not with auto)", fg: t.textSubtle }] }
+    const levels = effortLevelsFor(ui.client, adapter, modelKey ? (getPath(loaded().config, modelKey) as string | undefined) : undefined)
+    if (!levels.length) return { segs: [{ text: `not supported by ${adapter} (no effort setting)`, fg: t.warning }] }
+    return {
+      segs: [
+        { text: `${adapter} supports: `, fg: t.textSubtle },
+        { text: levels.join(", "), fg: t.info },
+      ],
+    }
+  }
 
   /** "codex offers: gpt-5, gpt-5-mini, …" under a model setting. */
   const modelLine = (adapterKey: string): Line => {
     const t = ui.theme()
     const adapter = String(getPath(loaded().config, adapterKey) ?? "")
     const list = modelsFor(ui.client, adapter)
+    if (!adapter) return { segs: [{ text: "applies once an agent is chosen above (not with auto)", fg: t.textSubtle }] }
     return {
       segs: [
         { text: `${adapter} offers: `, fg: t.textSubtle },
@@ -658,8 +697,8 @@ export function SettingsOverlay(props: { onClose: () => void; applyTheme: (name:
         ? "space toggle"
         : kind === "theme" || kind === "style" || kind === "layout"
           ? "←→ change · enter gallery"
-          : kind === "number" || kind === "model"
-            ? `←→ ${kind === "model" ? "pick" : "adjust"} · enter type`
+          : kind === "number" || kind === "model" || kind === "effort"
+            ? `←→ ${kind === "model" || kind === "effort" ? "pick" : "adjust"} · enter type`
             : kind === "string" || kind === "list"
               ? "enter edit"
               : "←→ change"
@@ -699,6 +738,7 @@ export function SettingsOverlay(props: { onClose: () => void; applyTheme: (name:
         <box height={1} flexDirection="row">
           <Txt value={toStyled([{ segs: [{ text: "/ ", fg: ui.theme().primary, bold: true }] }], 2)} />
           <input
+            ref={(r: InputRenderable) => maskRef(r, () => ui.theme().textSubtle)}
             flexGrow={1}
             focused
             backgroundColor="transparent"
@@ -745,6 +785,7 @@ export function SettingsOverlay(props: { onClose: () => void; applyTheme: (name:
               editRef = r
               const v = value(editing()!)
               r.value = v === undefined || v === null ? "" : Array.isArray(v) ? v.join(", ") : String(v)
+              maskRef(r, () => ui.theme().textSubtle)
             }}
             flexGrow={1}
             focused

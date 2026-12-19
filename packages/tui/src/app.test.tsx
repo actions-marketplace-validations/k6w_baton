@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, test } from "bun:test"
+import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test"
 import { mkdtempSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -10,6 +10,9 @@ import { testRender } from "@opentui/solid"
 import { App } from "./App.tsx"
 import { UiContext } from "./context.ts"
 import { createUiState } from "./state.ts"
+
+// whole-app tests against a live daemon: 5 s is too tight on a busy machine
+setDefaultTimeout(30_000)
 
 let daemon: Daemon
 let client: BatonClient
@@ -509,6 +512,47 @@ describe("TUI", () => {
     m.dispose()
   })
 
+  test("always allow shows the rule it saves; one broader than the request takes a second A", async () => {
+    const g = await client.spawn({ adapter: "mock", name: "ruley", approval: "ask", options: { speed: 0 } })
+    await until(() => live.state.agents.get(g.agentId)?.status === "ready")
+    // earlier tests' requests would be selected first (the inbox starts at the oldest)
+    for (const p of [...daemon.runtime.state.approvals.values()]) await daemon.runtime.resolvePermission(p.agentId, p.requestId, null, "user")
+    daemon.runtime.emit(
+      {
+        type: "permission.requested",
+        data: {
+          requestId: "perm_rule1",
+          title: "git status",
+          kind: "execute",
+          options: [
+            { optionId: "once", name: "Allow", kind: "allow_once" },
+            { optionId: "always", name: "Always", kind: "allow_always" },
+            { optionId: "no", name: "Deny", kind: "reject_once" },
+          ],
+          rule: { kinds: ["execute"], match: "^git( |$)" },
+        },
+      },
+      g.agentId,
+    )
+    await until(() => live.state.approvals.has("perm_rule1"))
+    const m = await mount(140, 44)
+    await m.frame()
+    m.t.mockInput.pressKey("n", { ctrl: true })
+    let f = await m.frame()
+    expect(m.ui.overlay()).toBe("inbox")
+    expect(f).toContain("A / p save: allow execute ~ ^git( |$)")
+    expect(f).toContain("broader than this request")
+    await Bun.sleep(700) // the approve keys wait a moment after the list changes
+    m.t.mockInput.pressKey("A", { shift: true })
+    f = await m.frame()
+    expect(f).toContain("press A again to save it")
+    await Bun.sleep(100)
+    expect(live.state.approvals.has("perm_rule1")).toBe(true)
+    m.t.mockInput.pressKey("A", { shift: true })
+    await until(() => !live.state.approvals.has("perm_rule1"))
+    m.dispose()
+  })
+
   test("m on a focused card prefills '@name ' in the input (without typing the m)", async () => {
     const m = await mount(140, 44)
     await m.frame()
@@ -638,7 +682,8 @@ describe("TUI", () => {
     m.t.mockInput.pressKey("w")
     f = await m.frame()
     expect(f).toContain("saved")
-    expect(f).toContain(join(".baton", "transcripts"))
+    // the toast wraps a long path (a Windows temp folder) anywhere, so read its text, not the frame
+    expect(m.ui.toasts().some((x) => x.text.includes(join(".baton", "transcripts")))).toBe(true)
     m.t.mockInput.pressEscape()
     m.dispose()
   })
@@ -680,6 +725,8 @@ describe("TUI", () => {
       { type: "message.completed", data: { messageId: "ansi", role: "assistant", text: "progress 50%\rprogress 100% \x1b[31mred\x1b[0m done" } },
       w.agentId,
     )
+    // the daemon sends events on its next tick: wait until this client has it
+    await until(() => live.state.feed(w.agentId).index.has("ansi"))
     const m2 = await mount(140, 44)
     m2.ui.setZoomed(w.agentId)
     const f2 = await m2.frame()
@@ -820,6 +867,8 @@ describe("the user's messages in the orchestrator pane: pending until delivered 
     const m = await mount(120, 40)
     hold("wait your turn please")
     hold("and then this one")
+    // the events reach this client through the daemon socket: wait for them, not a fixed sleep
+    await until(() => ["wait your turn please", "and then this one"].every((x) => live.state.pending().some((p) => p.text === x)))
     let f = await m.frame()
     expect(f).toContain("wait your turn please")
     expect(f).toContain("◌ queued")
@@ -848,6 +897,7 @@ describe("the user's messages in the orchestrator pane: pending until delivered 
     const m = await mount(120, 40)
     const inputId = "in_test_steer"
     rt.emit({ type: "input.pending", data: { inputId, text: "change course now", mode: "steer" } }, id)
+    await until(() => live.state.pending(id).some((p) => p.inputId === inputId))
     let f = await m.frame()
     expect(f).toContain("change course now")
     expect(f).toContain("↳ steering")

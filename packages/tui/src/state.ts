@@ -21,9 +21,11 @@ import type { BatonClient } from "@batonsh/sdk"
 import { DEFAULT_VERBS, type ResolvedTheme, SPINNERS, STYLES, type StylePrefs } from "@batonsh/themes"
 import { type Accessor, createSignal, type Setter } from "solid-js"
 import { createStore, type SetStoreFunction } from "solid-js/store"
+import { commandItem, fitsToast, TOAST_MAX } from "./command-result.ts"
 import { Keymap } from "./keymap.ts"
 import { loadOnboarding, saveOnboarding } from "./onboarding.ts"
 import type { Replay } from "./replay.ts"
+import { bindStreamer } from "./ui/mask.ts"
 
 /** UI preferences that can change at runtime (persisted to the state dir, never to config files). */
 export type Prefs = Pick<
@@ -49,6 +51,7 @@ export type Prefs = Pick<
   | "verbose"
   | "vim"
   | "syntax"
+  | "streamer"
 >
 
 export const PREF_KEYS: (keyof Prefs)[] = [
@@ -73,6 +76,7 @@ export const PREF_KEYS: (keyof Prefs)[] = [
   "verbose",
   "vim",
   "syntax",
+  "streamer",
 ]
 
 /**
@@ -224,8 +228,11 @@ export type Overlay =
   | "takeover"
   | "digest"
   | "mem"
+  | "ps"
   | "learned"
   | "planmd"
+  | "permissions"
+  | "btw"
 export type Focus = { kind: "input" } | { kind: "agent"; agentId: string }
 
 export interface Toast {
@@ -307,6 +314,8 @@ export interface UiState {
   setPage: Setter<number>
   toasts: Accessor<Toast[]>
   toast: (text: string, level?: Toast["level"]) => void
+  /** A command's reply: a one-line confirmation toasts; longer output and errors become a block in the lead's feed. */
+  report: (command: string, text: string, level?: Toast["level"]) => void
   /** `!!command` runs from this terminal, shown inline in the orchestrator pane (tool items, oldest first). */
   shellRuns: Accessor<FeedItem[]>
   setShellRuns: Setter<FeedItem[]>
@@ -401,11 +410,14 @@ export function createUiState(opts: {
     verbose: opts.config.ui.verbose,
     vim: opts.config.ui.vim,
     syntax: opts.config.ui.syntax,
+    // older configs (and test fixtures) may not have it
+    streamer: opts.config.ui.streamer ?? false,
   }
   const projectRoot = opts.run.projectRoot || undefined
   const layered =
     opts.persist === false ? { prefs: base, source: {} } : layerPrefs(base, loadPrefs(projectRoot), projectRoot ? projectUiOverrides(projectRoot) : {})
   const [prefs, setPrefs] = createStore<Prefs>(layered.prefs)
+  bindStreamer(() => prefs.streamer)
   const prefSource = { ...layered.source }
   const [rawTheme, setTheme] = createSignal(opts.theme)
   // cached: theme() is read hundreds of times per frame
@@ -549,6 +561,24 @@ export function createUiState(opts: {
     toastTimers.add(timer)
   }
 
+  const report = (command: string, text: string, level: Toast["level"] = "info") => {
+    if (level !== "error" && fitsToast(text)) return toast(text.trim(), level)
+    if (!text.trim()) return
+    setShellRuns((list) => [...list.slice(-49), commandItem(command, text, level === "error")])
+    // the lead's feed is hidden (an agent zoomed, a panel open): say where the answer went
+    if (zoomed() || overlay()) {
+      const first = text.trim().split("\n")[0] ?? ""
+      toast(
+        level === "error"
+          ? first.length > TOAST_MAX
+            ? `${first.slice(0, TOAST_MAX - 1)}…`
+            : first
+          : `${command.trim().split(/\s+/)[0]}: the answer is in the lead's conversation`,
+        level,
+      )
+    }
+  }
+
   return {
     client: opts.client,
     run: opts.run,
@@ -606,6 +636,7 @@ export function createUiState(opts: {
     setComposerAction: (fn) => setComposerActionSig(() => fn),
     toasts,
     toast,
+    report,
     shellRuns,
     setShellRuns,
     wrongProject,

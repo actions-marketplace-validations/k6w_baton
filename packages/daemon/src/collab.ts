@@ -8,6 +8,8 @@ import { deferred, newId } from "@batonsh/protocol"
 import type { Hunk } from "./git.ts"
 import { staticRulesActive, staticViolations } from "./rules.ts"
 import type { AgentRuntime, Runtime } from "./runtime.ts"
+import { matchGlob, outsideScope } from "./scope.ts"
+import { holdStop } from "./stop-guard.ts"
 import { type MergeOutcome, mergeMessage, type Overlap, type Workspace, WorkspaceManager } from "./workspace.ts"
 
 /** Conflict prevention: `agentId` yields to `to` until its overlapping change is merged (or stops overlapping). */
@@ -61,6 +63,11 @@ function vendorOf(adapter: string): string {
   return adapter.replace(/-(acp|cli|stream)$/, "")
 }
 
+/** While an agent works, its workspace is refreshed this long after its last change (trailing)… */
+const REFRESH_BUSY_MS = 3000
+/** …but at least this often. */
+const REFRESH_MAX_WAIT_MS = 10_000
+
 /** Identity of the reviewed content: the snapshot's git tree hash (exact bytes, not just +/- counts). */
 function signature(ws: Workspace | undefined): string {
   return ws?.tree ?? `files:${(ws?.files ?? []).map((f) => `${f.path}:${f.added}:${f.removed}`).join("|")}`
@@ -71,7 +78,8 @@ export class Collaboration {
   private leases = new Map<string, Lease>()
   private reviews = new Map<string, Review>()
   private refreshTimers = new Map<string, ReturnType<typeof setTimeout>>()
-  private conflictSigs = new Map<string, string>()
+  /** Agent pairs (sorted ids) the lead was already told conflict. */
+  private conflictNotified = new Set<string>()
   /** Paused workers (conflict prevention), by the yielding agent. */
   private pauses = new Map<string, Pause>()
   /** agentId → path → when that path first showed up in its changes (who started editing later). */
@@ -92,8 +100,8 @@ export class Collaboration {
    * worktree (or setup command) fails the spawn — silently letting the agent edit the project
    * directly would bypass review and merge.
    */
-  async prepare(agent: AgentRuntime, isolation: "worktree" | "shared"): Promise<string> {
-    const ws = await this.workspaces.create(agent.info.agentId, agent.info.name, isolation)
+  async prepare(agent: AgentRuntime, isolation: "worktree" | "shared", seedFrom?: string): Promise<string> {
+    const ws = await this.workspaces.create(agent.info.agentId, agent.info.name, isolation, seedFrom)
     this.rt.emit({ type: "workspace.created", data: { path: ws.path, branch: ws.branch, base: ws.base, mode: ws.mode, ports: ws.ports } }, agent.info.agentId)
     return ws.path
   }
@@ -112,9 +120,13 @@ export class Collaboration {
       case "tool.update": {
         const touched = (e.data.content ?? []).filter((c) => c.type === "diff").map((c) => (c.type === "diff" ? c.path : ""))
         if (touched.length) this.checkLeases(agent, touched)
-        if (touched.length || e.data.status === "completed") this.scheduleRefresh(id)
+        // while the agent works: trailing, and only when its worktree actually changed (see scheduleRefresh)
+        if (touched.length || e.data.status === "completed") this.scheduleRefresh(id, REFRESH_BUSY_MS, true)
         break
       }
+      case "turn.started":
+        this.scopeSent.delete(id)
+        break
       case "turn.completed":
       case "turn.interrupted":
         this.scheduleRefresh(id, 300)
@@ -148,24 +160,44 @@ export class Collaboration {
     this.taskOwners.delete(agent.info.agentId)
   }
 
-  private scheduleRefresh(agentId: string, delay = 1200) {
+  /** When the first refresh still waiting was asked for, per agent (a busy agent still gets one every REFRESH_MAX_WAIT_MS). */
+  private refreshAsked = new Map<string, number>()
+  /** A refresh still waiting is a full one (not `ifChanged`). */
+  private refreshFull = new Set<string>()
+
+  /**
+   * Refresh the agent's workspace after `delay`; a later call restarts the wait (trailing), but a
+   * busy agent is never left unrefreshed longer than REFRESH_MAX_WAIT_MS. `ifChanged`: the git
+   * snapshot is skipped when nothing in the worktree changed since the last one (the tool calls
+   * that only read). A full refresh asked for meanwhile (turn end, resume) wins.
+   */
+  private scheduleRefresh(agentId: string, delay = 1200, ifChanged = false) {
     const ws = this.workspaces.byAgent.get(agentId)
     if (ws?.mode !== "worktree") return
     const prev = this.refreshTimers.get(agentId)
     if (prev) clearTimeout(prev)
-    const t = setTimeout(() => {
-      this.refreshTimers.delete(agentId)
-      void this.refresh(agentId)
-    }, delay)
+    const now = Date.now()
+    const asked = this.refreshAsked.get(agentId) ?? now
+    this.refreshAsked.set(agentId, asked)
+    if (!ifChanged) this.refreshFull.add(agentId)
+    const t = setTimeout(
+      () => {
+        this.refreshTimers.delete(agentId)
+        this.refreshAsked.delete(agentId)
+        const full = this.refreshFull.delete(agentId)
+        void this.refresh(agentId, undefined, { ifChanged: !full })
+      },
+      Math.max(0, Math.min(delay, asked + REFRESH_MAX_WAIT_MS - now)),
+    )
     t.unref?.()
     this.refreshTimers.set(agentId, t)
   }
 
   /** `before`: the workspace's signature from before a change made outside this refresh (e.g. a hunk revert that refreshed it already). */
-  async refresh(agentId: string, before = signature(this.workspaces.byAgent.get(agentId))): Promise<Workspace | undefined> {
+  async refresh(agentId: string, before = signature(this.workspaces.byAgent.get(agentId)), opts: { ifChanged?: boolean } = {}): Promise<Workspace | undefined> {
     let ws: Workspace | undefined
     try {
-      ws = await this.workspaces.refresh(agentId)
+      ws = await this.workspaces.refresh(agentId, opts)
     } catch (e) {
       this.rt.emit({ type: "log", data: { level: "debug", message: `workspace refresh: ${e instanceof Error ? e.message : e}` } }, agentId)
       return undefined
@@ -176,65 +208,120 @@ export class Collaboration {
       const added = ws.files.reduce((n, f) => n + f.added, 0)
       const removed = ws.files.reduce((n, f) => n + f.removed, 0)
       this.rt.emit({ type: "workspace.changed", data: { files: ws.files, added, removed } }, agentId)
-      this.checkScope(
-        agentId,
-        ws.files.map((f) => f.path),
-      )
+      await this.checkScope(agentId, ws)
       if (this.rt.config.workspace.conflict_check) await this.checkConflicts(agentId)
     }
+    this.flushScope(agentId)
     return ws
   }
 
-  private scopeSeen = new Map<string, string>()
+  /** Out-of-scope files found but not announced yet, per agent (announced at the turn's end, in one message). */
+  private scopePending = new Map<string, { files: Set<string>; scope: string }>()
+  /** Out-of-scope files already announced, per agent: never announced again. */
+  private scopeReported = new Map<string, Set<string>>()
+  /** Agents already announced to during their current turn. */
+  private scopeSent = new Set<string>()
+  private scopeTimers = new Map<string, ReturnType<typeof setTimeout>>()
+  /** A worker still busy this long after the first stray file is told about it anyway (once per turn). */
+  scopeDebounceMs = 60_000
 
-  /** Files changed outside the agent's task scope (task.files globs) → flag once per new set. */
-  private checkScope(agentId: string, paths: string[]) {
+  /**
+   * Changed files outside the agent's task scope. Not flagged: tests/benches/snapshots of claimed
+   * code, new files in a package or folder it has a claim in, lockfiles and generated files, files
+   * the task brief names (see scope.ts). What is left is collected and announced once per turn.
+   */
+  private async checkScope(agentId: string, ws: Workspace) {
     const taskId = this.taskOwners.get(agentId) ?? [...this.rt.state.tasks.values()].find((t) => t.owner === agentId)?.taskId
     if (!taskId) return
     const created = this.rt.store
       .query({ runId: this.rt.runId, types: ["task.created"] })
       .findLast((e) => e.type === "task.created" && e.data.taskId === taskId)
-    const globs = created?.type === "task.created" ? created.data.files : undefined
-    if (!globs?.length) return
-    const outside = paths.filter((p) => !globs.some((g) => matchGlob(g, p)))
+    const task = created?.type === "task.created" ? created.data : undefined
+    const globs = task?.files
+    if (!task || !globs?.length) return
+    this.expire()
+    const claims = [...globs, ...[...this.leases.values()].filter((l) => l.agentId === agentId).flatMap((l) => l.globs)]
+    const known = new Set([...(this.scopeReported.get(agentId) ?? []), ...(this.scopePending.get(agentId)?.files ?? [])])
+    const probe = ws.files.map((f) => f.path)
+    const added = probe.some((p) => !known.has(p) && !claims.some((g) => matchGlob(g, p))) ? await this.workspaces.addedFiles(agentId) : new Set<string>()
+    const outside = outsideScope({
+      files: ws.files.map((f) => ({ path: f.path, isNew: added.has(f.path) })),
+      claims,
+      brief: [task.title, task.description, task.acceptance].filter(Boolean).join("\n"),
+      packageRoot: (dir) => this.workspaces.packageRootOf(agentId, dir),
+    }).filter((p) => !known.has(p))
     if (!outside.length) return
-    const sig = [...outside].sort().join(",")
-    const seen = this.scopeSeen.get(agentId)
-    if (seen === sig) return
-    const prev = new Set(seen ? seen.split(",") : [])
-    this.scopeSeen.set(agentId, sig)
-    const name = this.rt.agents.get(agentId)?.info.name ?? "agent"
-    // only the new unexpected files (and at most a short summary of the scope, never all of it)
-    const fresh = outside.filter((p) => !prev.has(p))
-    const files = listShort(fresh.length ? fresh : outside)
-    const scope = scopeSummary(globs)
-    this.rt.emit({ type: "agent.attention", data: { reason: "scope", detail: `${files} — outside ${scope}` } }, agentId)
-    this.notifyLead(`${name} changed files outside its task scope (${scope}): ${files}. Check whether that's intended before merging.`)
+    const pending = this.scopePending.get(agentId) ?? { files: new Set<string>(), scope: scopeSummary(globs) }
+    for (const p of outside) pending.files.add(p)
+    this.scopePending.set(agentId, pending)
+    // a worker that is still going is told at its turn's end — or after a pause, once per turn
+    if (this.rt.agents.get(agentId)?.busy && !this.scopeSent.has(agentId) && !this.scopeTimers.has(agentId)) {
+      const t = setTimeout(() => {
+        this.scopeTimers.delete(agentId)
+        this.flushScope(agentId, true)
+      }, this.scopeDebounceMs)
+      t.unref?.()
+      this.scopeTimers.set(agentId, t)
+    }
   }
 
+  /** Announce what has been collected (one message to the lead, one attention flag) when the agent is between turns. */
+  private flushScope(agentId: string, force = false) {
+    const pending = this.scopePending.get(agentId)
+    if (!pending?.files.size) return
+    const busy = !!this.rt.agents.get(agentId)?.busy
+    if (!force && busy) return
+    if (busy && this.scopeSent.has(agentId)) return
+    const timer = this.scopeTimers.get(agentId)
+    if (timer) clearTimeout(timer)
+    this.scopeTimers.delete(agentId)
+    this.scopePending.delete(agentId)
+    const reported = this.scopeReported.get(agentId) ?? new Set<string>()
+    for (const p of pending.files) reported.add(p)
+    this.scopeReported.set(agentId, reported)
+    if (busy) this.scopeSent.add(agentId)
+    const name = this.rt.agents.get(agentId)?.info.name ?? "agent"
+    const files = listShort([...pending.files])
+    this.rt.emit({ type: "agent.attention", data: { reason: "scope", detail: `${files} — outside ${pending.scope}` } }, agentId)
+    this.notifyLead(`${name} changed files outside its task scope (${pending.scope}): ${files}. Check whether that's intended before merging.`)
+  }
+
+  /**
+   * Predicted conflicts of this agent with the others. The lead hears about a pair once; again only
+   * after the pair was clear in between. Not reported: pairs with a side that is stopped, changes
+   * that don't share a line (git calls neighbouring edits a conflict, but nothing is lost: the
+   * state shows it, the lead isn't alarmed), and identical changes (git merges those cleanly).
+   */
   private async checkConflicts(agentId: string) {
     const found = await this.workspaces.conflictsFor(agentId).catch(() => undefined)
-    const conflicts = found ?? []
     const mode = this.rt.config.workspace.conflict_prevention
+    const me = this.alive(agentId)
     // pairs still on the same lines, or not known (a failed check never counts as "resolved")
     const still = new Set<string>()
-    for (const c of conflicts) {
+    for (const c of found ?? []) {
       const key = [agentId, c.with].sort().join("|")
-      const sig = c.files.sort().join(",")
-      // the same lines (not just the same file): what prevention acts on
-      const ov = mode !== "off" ? await this.workspaces.overlap(agentId, c.with, c.files).catch(() => undefined) : undefined
-      const same = !!ov && ov.files.length > 0 && ov.lines >= this.rt.config.workspace.conflict_min_lines
+      const other = this.alive(c.with)
+      const ov = await this.workspaces.overlap(agentId, c.with, c.files).catch(() => undefined)
+      const sharesLines = !!ov && ov.files.length > 0
+      const same = sharesLines && ov.lines >= this.rt.config.workspace.conflict_min_lines
       if (same || (mode !== "off" && !ov)) still.add(c.with)
-      if (this.conflictSigs.get(key) === sig) continue
-      this.conflictSigs.set(key, sig)
+      if (!me || !other) continue
+      if (this.conflictNotified.has(key)) continue
+      this.conflictNotified.add(key)
       this.rt.emit({ type: "workspace.conflict", data: { with: c.with, files: c.files, kind: "merge" } }, agentId)
       this.rt.emit({ type: "workspace.conflict", data: { with: agentId, files: c.files, kind: "merge" } }, c.with)
+      if (ov && !sharesLines) continue
       if (same && ov && mode !== "off" && this.preventConflict(agentId, c.with, ov, mode)) continue
       const a = this.rt.agents.get(agentId)?.info.name
       const b = this.rt.agents.get(c.with)?.info.name
       this.notifyLead(
         `Conflict ahead: ${a} and ${b} both changed ${c.files.join(", ")} in incompatible ways. Merge one, then \`sync\` the other (or reassign the files).`,
       )
+    }
+    // a pair that no longer conflicts is resolved: a later conflict is news again
+    if (found) {
+      const now = new Set(found.map((c) => [agentId, c.with].sort().join("|")))
+      for (const key of [...this.conflictNotified]) if (key.split("|").includes(agentId) && !now.has(key)) this.conflictNotified.delete(key)
     }
     // a pause whose pair no longer overlaps (one side reworked its change): resume it
     if (found)
@@ -486,7 +573,10 @@ export class Collaboration {
       for (const p of [...this.pauses.values()]) if (p.to === agentId) await this.resumePaused(p, "merged")
       // merged changes can resolve or create conflicts for everyone else
       for (const other of this.workspaces.byAgent.keys()) if (other !== agentId) this.scheduleRefresh(other, 200)
+      await this.stopMerged(agent)
     } else if (r.status === "empty") {
+      // nothing to wait for any more
+      for (const p of [...this.pauses.values()]) if (p.to === agentId) await this.resumePaused(p, "no-overlap")
       this.rt.emit({ type: "workspace.merge", data: { status: "merged", files: [], added: 0, removed: 0, detail: "nothing to merge" } }, agentId)
     } else {
       this.rt.emit(
@@ -498,15 +588,29 @@ export class Collaboration {
     return r
   }
 
+  /**
+   * A worker whose work just landed is done: stop it so it leaves the swarm (its worktree is
+   * cleaned up as `workspace.cleanup` says). Not the lead, not a worker that has new work (running,
+   * queued, owed to a dispatcher, or changes in its worktree since the merge), not when
+   * `workspace.kill_merged` is off.
+   */
+  private async stopMerged(agent: AgentRuntime) {
+    const id = agent.info.agentId
+    if (!this.rt.config.workspace.kill_merged || agent.info.isOrchestrator || agent.closing || agent.held) return
+    if (this.workspaces.byAgent.get(id)?.mode !== "worktree") return
+    if (agent.busy || agent.inputs.length || agent.inbox.length || agent.resultTo.size) return
+    const left = await this.workspaces.refresh(id, { exact: true }).catch(() => undefined)
+    if (!left || left.files.length || agent.busy || agent.closing) return
+    this.rt.emit({ type: "orch.note", data: { level: "info", text: `${agent.info.name}'s work is merged: stopping it (workspace.kill_merged)` } }, id)
+    void this.rt.kill(id).catch(() => {})
+  }
+
   async undoMerge(agentId?: string) {
     const r = await this.workspaces.undoMerge(agentId)
-    const target = r.agentName ? this.rt.findAgent(r.agentName) : undefined
-    if (r.ok && target) {
-      this.rt.emit(
-        { type: "workspace.merge", data: { status: "undone", files: r.files, ...(r.after ? { undo: { after: r.after } } : {}) } },
-        target.info.agentId,
-      )
-      this.scheduleRefresh(target.info.agentId, 0)
+    // the worker may be gone (stopped after its merge): the record still names it
+    if (r.ok && r.agentId && this.rt.state.agents.has(r.agentId)) {
+      this.rt.emit({ type: "workspace.merge", data: { status: "undone", files: r.files, ...(r.after ? { undo: { after: r.after } } : {}) } }, r.agentId)
+      this.scheduleRefresh(r.agentId, 0)
     }
     return r
   }
@@ -534,13 +638,30 @@ export class Collaboration {
   async remove(agentId: string) {
     const timer = this.refreshTimers.get(agentId)
     if (timer) clearTimeout(timer)
+    this.refreshTimers.delete(agentId)
+    this.refreshAsked.delete(agentId)
+    this.refreshFull.delete(agentId)
     for (const [id, l] of this.leases) if (l.agentId === agentId) this.releaseLease(id)
     this.pauses.delete(agentId)
     this.firstEdit.delete(agentId)
+    this.scopePending.delete(agentId)
+    this.scopeReported.delete(agentId)
+    this.scopeSent.delete(agentId)
+    const st = this.scopeTimers.get(agentId)
+    if (st) clearTimeout(st)
+    this.scopeTimers.delete(agentId)
+    for (const k of [...this.conflictNotified]) if (k.split("|").includes(agentId)) this.conflictNotified.delete(k)
     for (const p of [...this.pauses.values()]) if (p.to === agentId) await this.resumePaused(p, "gone")
-    const r = await this.workspaces.remove(agentId).catch((e) => ({ kept: true, reason: String(e) }))
+    // saving its work (a WIP commit) must not be cut off by the daemon's hard stop at shutdown
+    const release = holdStop(this.rt, `saving ${this.rt.agents.get(agentId)?.info.name ?? agentId}'s work`)
+    const r = await this.workspaces
+      .remove(agentId)
+      .catch((e) => ({ kept: true, reason: String(e) }))
+      .finally(release)
     if (this.rt.state.workspaces.has(agentId)) this.rt.emit({ type: "workspace.removed", data: r }, agentId)
-    if (r.kept && r.reason) this.rt.emit({ type: "orch.note", data: { level: "warn", text: r.reason } }, agentId)
+    // "cleanup = never" is the user's own setting: nothing to warn about
+    if (r.kept && r.reason && this.rt.config.workspace.cleanup !== "never")
+      this.rt.emit({ type: "orch.note", data: { level: "warn", text: r.reason } }, agentId)
   }
 
   // ───────────────────────────── leases ─────────────────────────────
@@ -591,7 +712,7 @@ export class Collaboration {
   private checkLeases(agent: AgentRuntime, paths: string[]) {
     this.expire()
     for (const l of this.leases.values()) {
-      if (l.agentId === agent.info.agentId || !l.exclusive) continue
+      if (l.agentId === agent.info.agentId || !l.exclusive || !this.alive(l.agentId)) continue
       // warn once per (agent, lease, file) — every further edit of the same file would otherwise re-steer
       const hit = paths.filter((p) => l.globs.some((g) => matchGlob(g, p))).filter((p) => !this.leaseWarned.has(`${agent.info.agentId}|${l.leaseId}|${p}`))
       if (!hit.length) continue
@@ -684,7 +805,15 @@ When done, call the baton tool submit_review with verdict "approve" or "changes_
         // the built-in (or your) reviewer role: read-only, with review instructions
         role: "reviewer",
         parentId: opts.requester,
-        ...(opts.model ? { model: opts.model } : {}),
+        // an explicit model wins; else workspace.reviewer_model, but only for the configured reviewer agent
+        ...(opts.model
+          ? { model: opts.model }
+          : adapter === this.rt.config.workspace.reviewer && this.rt.config.workspace.reviewer_model
+            ? { model: this.rt.config.workspace.reviewer_model }
+            : {}),
+        ...(adapter === this.rt.config.workspace.reviewer && this.rt.config.workspace.reviewer_effort
+          ? { effort: this.rt.config.workspace.reviewer_effort }
+          : {}),
         cwd: reviewCwd,
         isolation: "shared",
         prompt: task,
@@ -839,15 +968,9 @@ export function scopeSummary(globs: string[]): string {
   return globs.length <= 3 ? globs.join(", ") : `its ${globs.length} claimed paths`
 }
 
-/** Minimal glob support: `*` (segment), `**` (any depth), `?`; plain paths match prefixes (dirs). */
 const reviewerName = (rt: Runtime, id: string) => rt.agents.get(id)?.info.name ?? "reviewer"
 
-export function matchGlob(glob: string, path: string): boolean {
-  const g = glob.replace(/^\.\//, "")
-  const p = path.replace(/^\.\//, "")
-  if (!/[*?]/.test(g)) return p === g || p.startsWith(`${g.replace(/\/$/, "")}/`)
-  return new Bun.Glob(g).match(p)
-}
+export { matchGlob }
 
 function globsOverlap(a: string, b: string): boolean {
   const lit = (g: string) => g.replace(/^\.\//, "").split(/[*?]/)[0] ?? ""

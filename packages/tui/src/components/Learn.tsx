@@ -3,6 +3,8 @@
  * try out on the spot), and the Recipes gallery.
  */
 import { existsSync } from "node:fs"
+import { homedir } from "node:os"
+import { sep } from "node:path"
 import { loadConfig, projectPaths } from "@batonsh/kernel"
 import { STYLES } from "@batonsh/themes"
 import { useKeyboard, useTerminalDimensions } from "@opentui/solid"
@@ -12,6 +14,7 @@ import { AUTONOMY_INFO, type Autonomy } from "../autonomy.ts"
 import { useUi } from "../context.ts"
 import { keyString } from "../keymap.ts"
 import { clip, type Line, type Seg, width as sw, wrap } from "../lines.ts"
+import { modelWithEffort } from "../models.ts"
 import {
   batonCommand,
   type DetectedAdapter,
@@ -405,7 +408,7 @@ Baton runs a small background daemon per project. It starts coding agents — Cl
 \`\`\`
 - Type a task **without @** and it goes to the **orchestrator**, an agent too. It decides how many agents to use, gives each a clear task, waits for results, reviews and merges.
 - Agents talk over the **bus**: they message each other, report progress and claim files.
-- \`ctrl+c\` twice quits and stops every agent; \`/quit\` leaves them working, and \`baton\` re-attaches.`,
+- \`ctrl+c\` twice (or \`/quit\`) quits and stops every agent; \`/detach\` leaves them working, and \`baton\` re-attaches.`,
   },
   {
     id: "talk",
@@ -753,7 +756,7 @@ export const TIPS: { text: string; key?: string }[] = [
   { text: "Rebind any key in Settings > Keys:", key: "settings.open" },
   { text: "/recipe implement-review runs a writer and a reviewer from different vendors." },
   { text: "/doctor checks your terminal, agents and logins." },
-  { text: "!!command runs a shell command here and shows its output inline." },
+  { text: "!!command (or `$ command`: dollar, then a space) runs a shell command here and shows its output inline; ctrl+c stops it." },
   { text: "Put your own script in the status bar with ui.status_command." },
 ]
 
@@ -770,6 +773,16 @@ export function emptyPaneLines(ui: ReturnType<typeof useUi>, width: number, tipI
     out.push({ segs: [{ text: l, fg: t.text }] })
   for (const l of wrap("@name talks to one agent directly · /spawn codex 3 starts agents yourself · nothing touches your files until you merge", width))
     out.push({ segs: [{ text: l, fg: t.textMuted }] })
+  // the folder this chat works in, and the lead's model before it exists (/model orchestrator <model>)
+  const root = ui.run.projectRoot
+  if (root) {
+    const home = homedir()
+    const shown = root === home || root.startsWith(home + sep) ? `~${root.slice(home.length)}` : root
+    const lead = ui.run.orchestratorId
+      ? undefined
+      : modelWithEffort(ui.run.leadModel ?? ui.config.orchestrator.model, ui.run.leadEffort ?? ui.config.orchestrator.effort)
+    for (const l of wrap(`in ${shown}${lead ? ` · lead ${lead}` : ""}`, width)) out.push({ segs: [{ text: l, fg: t.textMuted }] })
+  }
   const tip = TIPS[tipIndex % TIPS.length]!
   const k = tip.key ? ui.keymap.keysFor(tip.key)[0] : undefined
   out.push({ segs: [{ text: "" }] })

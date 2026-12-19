@@ -12,6 +12,7 @@ import { z } from "zod"
 import { formatCheckpoint } from "./checkpoints.ts"
 import { textPart } from "./full-text.ts"
 import { hostAllowed, misdirected } from "./host-guard.ts"
+import { planDelivery } from "./planmode.ts"
 import { formatPoll, getPoll, startPoll } from "./poll.ts"
 import { listReports, readReport, saveReport } from "./reports.ts"
 import { adapterOf, budgetGate, budgetStatus, routeSpawn, taskText } from "./routing.ts"
@@ -186,7 +187,7 @@ export function buildMcpServer(rt: Runtime, caller: AgentRuntime, signal?: Abort
         kind: z.enum(["chat", "request", "reply"]).optional(),
       },
     },
-    (a) => guard(() => ok(`sent (${rt.send({ from: me, to: a.to, body: a.body, delivery: a.delivery, kind: a.kind })})`)),
+    (a) => guard(() => ok(`sent (${rt.send({ from: me, to: a.to, body: a.body, delivery: planDelivery(rt, me, a.delivery), kind: a.kind })})`)),
   )
 
   server.registerTool(
@@ -211,6 +212,8 @@ export function buildMcpServer(rt: Runtime, caller: AgentRuntime, signal?: Abort
         } finally {
           stop()
         }
+        // cancelled: the client reads no reply, so the user's input stays for the live session
+        if (signal?.aborted) return ok("(cancelled)")
         const user = userLines(rt.takeInputsForWait(me), "read_inbox")
         if (user) return ok([user, formatMessages(msgs)].filter(Boolean).join("\n\n---\n\n"))
         if (msgs.length === 0) {
@@ -542,6 +545,12 @@ Give each worker what it needs to succeed: ${[f.roles && "a role", "the files it
           name: z.string().optional(),
           label: z.string().optional().describe("2-3 word task label shown on the agent's card"),
           model: z.string().optional(),
+          effort: z
+            .string()
+            .optional()
+            .describe(
+              "Reasoning effort: low, medium, high, xhigh or max, for agents that support it (claude, codex). Higher thinks longer and costs more; omit for the default (a role or setting may supply one)",
+            ),
           ...(f.roles
             ? {
                 role: z
@@ -557,6 +566,7 @@ Give each worker what it needs to succeed: ${[f.roles && "a role", "the files it
             ? { acceptance: z.string().optional().describe("A command that must pass before its result counts (e.g. 'bun test src/auth'). Baton runs it.") }
             : {}),
           access: z.enum(["read-only", "write"]).optional().describe("read-only: may not edit files (reviews, research, audits)"),
+          mode: z.enum(["normal", "plan"]).optional().describe("plan: it only reads and plans until the user approves its plan, then carries it out"),
           count: z.number().int().min(1).max(10).optional().describe("Spawn several identical agents"),
           task_id: z.string().optional().describe("Plan task this agent works on (from plan_tasks)"),
           tier: z
@@ -618,11 +628,13 @@ Give each worker what it needs to succeed: ${[f.roles && "a role", "the files it
           // the spawn as asked, minus model / tier: an escalated retry repeats it one tier up
           const base = {
             adapter: adapterRef ?? "",
+            ...(a.effort ? { effort: a.effort } : {}),
             instructions: a.instructions,
             skills: a.skills,
             files: a.files,
             acceptance: a.acceptance,
             access: a.access,
+            ...(a.mode ? { mode: a.mode } : {}),
             label: a.label,
             role: a.role,
             parentId: me,
@@ -633,6 +645,7 @@ Give each worker what it needs to succeed: ${[f.roles && "a role", "the files it
           }
           const routed = route ? { kind: route.kind, basis: route.basis, ...(route.tier ? { tier: route.tier } : {}), why: route.why, retry: base } : undefined
           const names: string[] = []
+          let effortNote = ""
           for (let i = 0; i < n; i++) {
             const info = await rt.spawn({
               ...base,
@@ -642,8 +655,10 @@ Give each worker what it needs to succeed: ${[f.roles && "a role", "the files it
               ...(routed ? { routed } : {}),
             })
             names.push(info.name)
+            if (a.effort && !info.effort) effortNote = ` (note: effort "${a.effort}" was not applied: ${info.adapter} doesn't support it)`
           }
-          const roleNote = a.role && !rt.roles().has(a.role.toLowerCase()) ? ` (note: no role "${a.role}" is defined; list_roles shows them)` : ""
+          const roleNote =
+            effortNote + (a.role && !rt.roles().has(a.role.toLowerCase()) ? ` (note: no role "${a.role}" is defined; list_roles shows them)` : "")
           // no skills given (directly or through the role): point the lead at the ones that fit the task
           const roleSkills = a.role ? rt.roles().get(a.role.toLowerCase())?.skills : undefined
           const fit =
@@ -1045,6 +1060,7 @@ Give each worker what it needs to succeed: ${[f.roles && "a role", "the files it
           } finally {
             stop()
           }
+          if (signal?.aborted) return ok("(cancelled)")
           const elapsed = performance.now() - started
           const pending = [...wanted].filter((w) => !msgs.some((m) => m.kind === "result" && m.fromName.toLowerCase() === w))
           // the user wrote while this waited: their message comes first, and this returns now
@@ -1251,12 +1267,22 @@ Give each worker what it needs to succeed: ${[f.roles && "a role", "the files it
   return server
 }
 
+type RpcMsg = { method?: unknown; id?: unknown; params?: { requestId?: unknown; _meta?: { progressToken?: unknown } } } | null | undefined
+const rpcMsgs = (body: unknown): RpcMsg[] => (Array.isArray(body) ? body : [body]) as RpcMsg[]
+
+/**
+ * Tool calls still being answered, per agent token and JSON-RPC id. The server is stateless (one
+ * McpServer per POST), so a client's `notifications/cancelled` (the MCP SDK client sends it when a
+ * call is aborted or times out) arrives on a different POST than the call it cancels, and the client
+ * keeps the call's HTTP stream open. Without this the cancelled wait_for_results stayed
+ * registered and swallowed the user's next message (see mcp.test.ts).
+ */
+const inflight = new Map<string, AbortController>()
+const callKey = (token: string, id: unknown) => `${token}\0${typeof id}:${String(id)}`
+
 function wantsProgress(body: unknown): boolean {
-  const msgs = Array.isArray(body) ? body : [body]
-  return msgs.some((m) => {
-    const msg = m as { method?: unknown; params?: { _meta?: { progressToken?: unknown } } } | null | undefined
-    return msg?.method === "tools/call" && msg.params?._meta?.progressToken !== undefined
-  })
+  const msgs = rpcMsgs(body)
+  return msgs.some((m) => m?.method === "tools/call" && m.params?._meta?.progressToken !== undefined)
 }
 
 export interface McpHttpServer {
@@ -1283,15 +1309,31 @@ export function startMcpServer(rt: Runtime, port = 0): McpHttpServer {
       if (req.method !== "POST") return new Response(null, { status: 405, headers: { Allow: "POST" } })
       // A request carrying a progressToken gets an SSE response so progress notifications (the
       // keep-alive for long waits) reach the client; everything else stays a plain JSON reply.
-      const stream = wantsProgress(
-        await req
-          .clone()
-          .json()
-          .catch(() => undefined),
-      )
-      const mcp = buildMcpServer(rt, caller, req.signal)
+      const body: unknown = await req
+        .clone()
+        .json()
+        .catch(() => undefined)
+      const stream = wantsProgress(body)
+      const msgs = rpcMsgs(body)
+      for (const m of msgs)
+        if (m?.method === "notifications/cancelled" && m.params?.requestId !== undefined) inflight.get(callKey(caller.token, m.params.requestId))?.abort()
+      // aborted when the client goes away or cancels the call (whichever comes first)
+      const ac = new AbortController()
+      const abort = () => ac.abort()
+      if (req.signal.aborted) abort()
+      else req.signal.addEventListener("abort", abort, { once: true })
+      const calls = msgs.filter((m) => m?.method === "tools/call" && m.id !== undefined).map((m) => callKey(caller.token, m?.id))
+      for (const k of calls) inflight.set(k, ac)
+      const done = () => {
+        req.signal.removeEventListener("abort", abort)
+        for (const k of calls) if (inflight.get(k) === ac) inflight.delete(k)
+      }
+      const mcp = buildMcpServer(rt, caller, ac.signal)
       const transport = new WebStandardStreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: !stream })
-      const close = () => queueMicrotask(() => void mcp.close().catch(() => {}))
+      const close = () => {
+        done()
+        queueMicrotask(() => void mcp.close().catch(() => {}))
+      }
       if (stream) {
         // the response streams after handleRequest returns: tear down once the final reply is sent
         const send = transport.send.bind(transport)

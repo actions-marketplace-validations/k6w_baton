@@ -2,6 +2,10 @@
  * Append-only event store (SQLite, WAL). The single source of truth: every projection
  * (agent state, bus, tasks, costs, UI feeds) is a fold over these events, so runs can be
  * resumed after a crash and replayed deterministically.
+ *
+ * Appends are written in batches (one transaction per WRITE_BATCH_MS, see `flush`): a clean exit,
+ * `close()` or a crash that still runs `process.on("exit")` writes them all, but a process killed
+ * outright (SIGKILL, power loss) can lose up to one batch interval of events.
  */
 import { Database } from "bun:sqlite"
 import { mkdirSync, renameSync, rmSync } from "node:fs"
@@ -37,6 +41,23 @@ export interface RunRow {
 }
 
 type Listener = (e: BatonEvent) => void
+type Row = [seq: number, id: string, ts: number, runId: string, agentId: string | null, taskId: string | null, type: string, data: string, raw: string | null]
+
+/** How long appended events wait to be written together, in one transaction. */
+export const WRITE_BATCH_MS = 16
+/** Written right away once this many are waiting (bounds what a burst holds in memory). */
+const WRITE_BATCH_MAX = 2000
+
+/** Stores with unwritten events: written when the process exits, however it exits. */
+const unflushed = new Set<EventStore>()
+let exitHook = false
+function hookExit() {
+  if (exitHook) return
+  exitHook = true
+  process.on("exit", () => {
+    for (const s of unflushed) s.flush()
+  })
+}
 
 /** `rawOutput` larger than this isn't stored: it repeats what `content` already shows. */
 export const MAX_RAW_OUTPUT = 8 * 1024
@@ -78,12 +99,68 @@ export class EventStore {
   private dispatching = false
   /** Last stored seq: what a live event carries. */
   private stored = 0
+  /**
+   * Appended events not written yet. `append` assigns each its seq right away (one writer: the
+   * daemon) and returns; they're written in one transaction per WRITE_BATCH_MS, which is ~10×
+   * cheaper than a commit per event. Every read writes them first, so reads see every append.
+   */
+  private unwritten: Row[] = []
+  private writeTimer?: ReturnType<typeof setTimeout>
+  private closed = false
 
   constructor(private readonly path: string = ":memory:") {
     if (path !== ":memory:") mkdirSync(dirname(path), { recursive: true })
     this.db = this.open()
     this.insert = this.prepareInsert()
-    this.stored = this.lastSeq()
+    this.stored = this.nextSeqBase()
+  }
+
+  /** Where new seqs continue: past the last event, and past any deleted ones (seqs are never reused). */
+  private nextSeqBase(): number {
+    const r = this.db.query("SELECT seq FROM sqlite_sequence WHERE name = 'events'").get() as { seq: number } | null
+    return Math.max(this.lastSeq(), r?.seq ?? 0)
+  }
+
+  /**
+   * Write the appended events still waiting. Called before every read, on close, and on process
+   * exit; a failed batch is written one event at a time, and an event that still fails is dropped
+   * (as `append` threw for it before batching), so a bad row can't wedge the queue.
+   */
+  flush(): void {
+    if (this.writeTimer) {
+      clearTimeout(this.writeTimer)
+      this.writeTimer = undefined
+    }
+    if (!this.unwritten.length || this.closed) return
+    const rows = this.unwritten
+    this.unwritten = []
+    unflushed.delete(this)
+    try {
+      this.db.transaction(() => {
+        for (const r of rows) this.insert.run(...r)
+      })()
+    } catch {
+      for (const r of rows) {
+        try {
+          this.insert.run(...r)
+        } catch (e) {
+          console.error(`baton: event #${r[0]} (${r[6]}) not stored: ${e instanceof Error ? e.message : e}`)
+        }
+      }
+    }
+  }
+
+  private scheduleWrite(): void {
+    if (this.unwritten.length >= WRITE_BATCH_MAX) {
+      this.flush()
+      return
+    }
+    unflushed.add(this)
+    hookExit()
+    if (!this.writeTimer) {
+      this.writeTimer = setTimeout(() => this.flush(), WRITE_BATCH_MS)
+      this.writeTimer.unref?.()
+    }
   }
 
   private open(): Database {
@@ -99,7 +176,7 @@ export class EventStore {
   }
 
   private prepareInsert() {
-    return this.db.query("INSERT INTO events (id, ts, run_id, agent_id, task_id, type, data, raw) VALUES (?, ?, ?, ?, ?, ?, ?, ?) RETURNING seq")
+    return this.db.query("INSERT INTO events (seq, id, ts, run_id, agent_id, task_id, type, data, raw) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)")
   }
 
   createRun(cwd: string, title?: string): string {
@@ -109,6 +186,7 @@ export class EventStore {
   }
 
   listRuns(limit = 50): RunRow[] {
+    this.flush()
     return this.db
       .query(
         `SELECT r.run_id as runId, r.started_at as startedAt, r.title, r.cwd,
@@ -124,9 +202,12 @@ export class EventStore {
     const ts = Date.now()
     const raw = this.keepRaw && ev.raw !== undefined ? JSON.stringify(ev.raw) : null
     let seq = this.stored
-    if (!opts.live) {
-      const row = this.insert.get(id, ts, runId, opts.agentId ?? null, opts.taskId ?? null, ev.type, stored(ev.type, data), raw) as { seq: number }
-      seq = this.stored = row.seq
+    // closed: nothing is stored any more (a late event from a shutting-down producer is dropped)
+    if (!opts.live && !this.closed) {
+      const json = stored(ev.type, data) // may throw: before the seq is taken
+      seq = ++this.stored
+      this.unwritten.push([seq, id, ts, runId, opts.agentId ?? null, opts.taskId ?? null, ev.type, json, raw])
+      this.scheduleWrite()
     }
     const out = {
       id,
@@ -166,6 +247,7 @@ export class EventStore {
   }
 
   query(opts: QueryOptions = {}): BatonEvent[] {
+    this.flush()
     const where: string[] = []
     const args: (string | number)[] = []
     if (opts.runId) {
@@ -238,6 +320,7 @@ export class EventStore {
 
   /** Lines added/removed in a run (the last diff of each file per tool call), without loading the run. */
   diffTotals(runId: string): { added: number; removed: number } {
+    this.flush()
     const count = (kind: string) => `(SELECT count(*) FROM json_each(c.value, '$.lines') l WHERE json_extract(l.value, '$.kind') = '${kind}')`
     return this.db
       .query(
@@ -254,6 +337,7 @@ export class EventStore {
   }
 
   lastSeq(): number {
+    this.flush()
     const r = this.db.query("SELECT MAX(seq) as s FROM events").get() as { s: number | null }
     return r.s ?? 0
   }
@@ -267,8 +351,37 @@ export class EventStore {
     this.db.query("INSERT INTO kv (k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v").run(k, v)
   }
 
+  /**
+   * Forget runs whose last event is older than `before` (ms): their events and run rows. Runs in
+   * `keep` stay. Returns the runs removed. The file keeps its size (SQLite reuses the pages); pass
+   * `vacuum` to shrink it — only with no other process using the log.
+   */
+  pruneRuns(before: number, keep: string[] = [], opts: { vacuum?: boolean; dryRun?: boolean } = {}): string[] {
+    this.flush() // events still buffered count (and go) too
+    const rows = this.db
+      .query(
+        `SELECT r.run_id AS runId, COALESCE((SELECT MAX(ts) FROM events e WHERE e.run_id = r.run_id), r.started_at) AS last
+           FROM runs r`,
+      )
+      .all() as { runId: string; last: number }[]
+    const keepSet = new Set(keep)
+    const gone = rows.filter((r) => r.last < before && !keepSet.has(r.runId)).map((r) => r.runId)
+    if (!gone.length || opts.dryRun) return gone
+    const del = this.db.query("DELETE FROM events WHERE run_id = ?")
+    const delRun = this.db.query("DELETE FROM runs WHERE run_id = ?")
+    this.db.transaction(() => {
+      for (const id of gone) {
+        del.run(id)
+        delRun.run(id)
+      }
+    })()
+    if (opts.vacuum && this.path !== ":memory:") this.db.exec("VACUUM")
+    return gone
+  }
+
   /** Bytes the database takes (pages × page size). */
   sizeBytes(): number {
+    this.flush()
     const n = this.db.query("PRAGMA page_count").get() as { page_count: number }
     const p = this.db.query("PRAGMA page_size").get() as { page_size: number }
     return n.page_count * p.page_size
@@ -288,7 +401,7 @@ export class EventStore {
    * Run it with no other process using the log (the daemon stopped).
    */
   compact(): { before: number; after: number; removed: number } {
-    const before = this.sizeBytes()
+    const before = this.sizeBytes() // writes what's waiting
     const db = this.db
     // one pass over the tool updates: which are superseded output snapshots
     db.exec(`
@@ -372,6 +485,10 @@ export class EventStore {
   }
 
   close(): void {
+    if (this.closed) return
+    this.flush()
+    this.closed = true
+    unflushed.delete(this)
     this.listeners.clear()
     this.db.close()
   }

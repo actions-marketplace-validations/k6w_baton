@@ -13,6 +13,7 @@ import type {
   PendingQuestion,
   PlanDocView,
   Question,
+  QuotaView,
   Snapshot,
   TaskView,
   ToolKind,
@@ -144,6 +145,10 @@ export class RunState {
   /** What the run is about (run.title): from the first task, the lead or the user. */
   title = ""
   titleBy?: "auto" | "lead" | "resume" | "user"
+  /** The model the lead will start with, chosen before it exists. */
+  leadModel: string | undefined
+  /** The effort the lead will start with, chosen before it exists. */
+  leadEffort: string | undefined
   /** Run-wide autonomy level (normal = per-agent settings). */
   autonomy: "normal" | "ask" | "auto" | "yolo" = "normal"
   /** The run budget set for this run (`/budget`, an approved raise); undefined: the config's. */
@@ -177,6 +182,8 @@ export class RunState {
   budgetHits: { scope: string; usedUsd: number; limitUsd: number; ts: number; agentId?: string }[] = []
   /** Programs agents left running, waiting for the user to end or keep them (by batch id). */
   leftovers = new Map<string, LeftoverBatch>()
+  /** Rate limits / quota per vendor (quota.updated), as last reported. */
+  quota = new Map<string, QuotaView>()
   bus: BusMessageView[] = []
   lastSeq = 0
   totals = { toolCalls: 0, messages: 0, added: 0, removed: 0, costUsd: 0, input: 0, output: 0 }
@@ -223,6 +230,8 @@ export class RunState {
     r.mode = s.mode
     if (s.budgetUsd) r.budgetUsd = s.budgetUsd
     if (s.title) r.title = s.title
+    r.leadModel = s.leadModel
+    r.leadEffort = s.leadEffort
     r.orchestratorId = s.orchestratorId
     for (const a of s.agents) r.agents.set(a.agentId, { ...a })
     for (const t of s.tasks) r.tasks.set(t.taskId, { ...t })
@@ -230,6 +239,7 @@ export class RunState {
     for (const q of s.questions ?? []) r.questions.set(q.requestId, { ...q })
     for (const o of s.learnOffers ?? []) r.learnOffers.set(o.offerId, { ...o })
     for (const b of s.leftovers ?? []) r.leftovers.set(b.batchId, { ...b })
+    for (const q of s.quota ?? []) r.quota.set(q.vendor, { ...q, windows: q.windows.map((w) => ({ ...w })) })
     if (s.planDoc) r.planDoc = { ...s.planDoc, edits: [...s.planDoc.edits] }
     r.bus = [...s.bus]
     r.totals = { ...s.totals }
@@ -293,6 +303,12 @@ export class RunState {
   }
 
   private fold(e: BatonEvent): void {
+    // a new run in the same daemon (/new): start from an empty chat, keeping what belongs to the project
+    if (e.type === "run.started" && this.runId && this.runId !== e.runId) {
+      const { lastSeq, projectName, branch, autonomy, viewers, version, trimExited, budgetUsd } = this
+      this.reset()
+      Object.assign(this, { lastSeq, projectName, branch, autonomy, viewers, version: version + 1, trimExited, budgetUsd })
+    }
     if (!this.runId) this.runId = e.runId
     const aid = e.agentId
     const agent = aid ? this.agents.get(aid) : undefined
@@ -311,6 +327,12 @@ export class RunState {
       case "run.started":
         this.projectRoot = e.data.cwd
         this.mode = e.data.mode
+        break
+      case "orch.model":
+        this.leadModel = e.data.model
+        break
+      case "orch.effort":
+        this.leadEffort = e.data.effort
         break
       case "orch.mode":
         this.mode = e.data.mode
@@ -561,6 +583,20 @@ export class RunState {
           }
         }
         break
+      case "quota.updated": {
+        // sparse updates: windows merge by id, absent fields keep what was known
+        const prev = this.quota.get(e.data.vendor)
+        const windows = new Map((prev?.windows ?? []).map((w) => [w.id, w]))
+        for (const w of e.data.windows) windows.set(w.id, { ...windows.get(w.id), ...stripUndefined(w), id: w.id, usedPct: w.usedPct })
+        this.quota.set(e.data.vendor, {
+          vendor: e.data.vendor,
+          windows: [...windows.values()],
+          ...(e.data.status ? { status: e.data.status } : prev?.status ? { status: prev.status } : {}),
+          ...(e.data.plan ? { plan: e.data.plan } : prev?.plan ? { plan: prev.plan } : {}),
+          ts: e.ts,
+        })
+        break
+      }
       case "usage.updated":
         if (agent) {
           const u = agent.usage
@@ -599,6 +635,8 @@ export class RunState {
             ...(e.data.cwd !== undefined ? { cwd: e.data.cwd } : {}),
             options: e.data.options,
             ts: e.ts,
+            ...(e.data.rule ? { rule: e.data.rule } : {}),
+            ...(e.data.plan ? { plan: true } : {}),
           })
           this.push(aid, { kind: "permission", id: e.data.requestId, title: e.data.title, ts: e.ts })
         }
@@ -890,6 +928,16 @@ export class RunState {
       case "orch.note":
         if (aid) this.push(aid, { kind: "note", id: `n_${e.id}`, text: e.data.text, ts: e.ts })
         break
+      // `/btw` side answers never enter the agent's feed; only their cost counts (under the agent, as btw)
+      case "btw.answered": {
+        const c = e.data.costUsd ?? 0
+        const target = this.agents.get(e.data.agentId)
+        if (c > 0) {
+          this.totals.costUsd += c
+          if (target) target.btwUsd = (target.btwUsd ?? 0) + c
+        }
+        break
+      }
       default:
         break
     }
@@ -903,6 +951,8 @@ export class RunState {
       projectName: this.projectName,
       branch: this.branch,
       mode: this.mode,
+      leadModel: this.leadModel,
+      leadEffort: this.leadEffort,
       autonomy: this.autonomy,
       ...(this.budgetUsd ? { budgetUsd: this.budgetUsd } : {}),
       ...(this.title ? { title: this.title } : {}),
@@ -919,6 +969,7 @@ export class RunState {
       workspaces: Object.fromEntries(this.workspaces),
       viewers: this.viewers,
       ...(this.leftovers.size ? { leftovers: [...this.leftovers.values()] } : {}),
+      ...(this.quota.size ? { quota: [...this.quota.values()] } : {}),
     }
   }
 

@@ -10,8 +10,12 @@ import type { FeedItem } from "@batonsh/kernel"
 import { formatClock, formatDuration, formatTokens } from "@batonsh/kernel"
 import type { AgentView } from "@batonsh/protocol"
 import { mix, type ResolvedTheme } from "@batonsh/themes"
+import { type CommandItem, isCommandItem, renderCommandBlock } from "./command-result.ts"
 import { highlightCode, langFromPath } from "./highlight.ts"
 import { renderMarkdown } from "./markdown.ts"
+import { modelWithEffort } from "./models.ts"
+import { maskDeep, maskGen } from "./ui/mask.ts"
+import { WAIT_SERIES, waitRow } from "./waits.ts"
 import { pairChangedLines, type WordSpan, wordDiff } from "./word-diff.ts"
 
 export interface Seg {
@@ -58,6 +62,8 @@ export interface RenderCtx {
   expanded?: { has(id: string): boolean }
   /** Key shown in "(ctrl+o)" hints for the verbose toggle. */
   verboseKey?: string
+  /** Draw every wait call as the plain tool row (the feed was not folded: see waits.ts). */
+  rawWaits?: boolean
   /** For durations of items still streaming. */
   now?: number
 }
@@ -296,12 +302,19 @@ export function itemStamp(it: FeedItem): string {
       return `${it.resolved ?? ""}|${Object.keys(it.answers ?? {}).length}`
     case "permission":
       return it.resolved ?? ""
+    case "user":
+      return `${it.text.length}:${hashOf(it, "text", it.text)}|${it.from ?? ""}|${it.to ?? ""}`
+    case "bus":
+      return `${it.from}|${it.to}|${it.body.length}:${hashOf(it, "body", it.body)}`
     case "todo":
       return it.entries.map((e) => `${e.status[0]}${e.content.length}:${hashOf(e, "content", e.content)}`).join(",")
     default:
       return ""
   }
 }
+
+/** The live wait row shows a clock: its cache key changes once a second, the rest of the feed's doesn't. */
+const tick = (it: FeedItem, ctx: RenderCtx): string => (it.kind === "tool" && it.name === WAIT_SERIES ? `|${Math.floor((ctx.now ?? 0) / 1000)}` : "")
 
 /**
  * Renders a feed, reusing the lines of items that haven't changed since the last call (keyed by
@@ -324,7 +337,7 @@ export class FeedRenderer {
       const m = mark?.(it)
       const expanded = it.kind === "tool" && ctx.expanded?.has(it.id) ? "x" : ""
       // a thought still streaming shows a live duration: never reuse it
-      const key = `${ctxKey}|${itemStamp(it)}|${m ? `${m.text}${m.fg}` : ""}|${expanded}|${it.kind === "message" && it.role === "thought" ? nextTs : ""}`
+      const key = `${ctxKey}|${maskGen()}|${itemStamp(it)}|${m ? `${m.text}${m.fg}` : ""}|${expanded}|${it.kind === "message" && it.role === "thought" ? nextTs : ""}${tick(it, ctx)}`
       let hit = this.cache.get(it.id)
       if (!hit || hit.key !== key) {
         const out: Line[] = []
@@ -349,7 +362,7 @@ export class FeedRenderer {
     for (let i = items.length - 1; i >= 0 && count < rows; i--) {
       const it = items[i] as FeedItem
       const nextTs = items[i + 1]?.ts
-      const key = `${ctxKey}|${itemStamp(it)}|${it.kind === "message" && it.role === "thought" ? nextTs : ""}`
+      const key = `${ctxKey}|${maskGen()}|${itemStamp(it)}|${it.kind === "message" && it.role === "thought" ? nextTs : ""}${tick(it, ctx)}`
       let hit = this.cache.get(it.id)
       if (!hit || hit.key !== key) {
         const out: Line[] = []
@@ -368,7 +381,9 @@ export class FeedRenderer {
 }
 
 /** `nextTs`: when the item after this one started (how long a thought took). */
-export function renderItem(it: FeedItem, ctx: RenderCtx, out: Line[], nextTs?: number): void {
+export function renderItem(item: FeedItem, ctx: RenderCtx, out: Line[], nextTs?: number): void {
+  // streamer mode: mask the item's text before it is wrapped (a key split over two rows is still caught)
+  const it = maskDeep(item)
   const t = ctx.theme
   const w = Math.max(8, ctx.width)
   const claude = ctx.look === "claude"
@@ -542,6 +557,10 @@ export function renderItem(it: FeedItem, ctx: RenderCtx, out: Line[], nextTs?: n
       return
     }
     case "error":
+      if (isCommandItem(it)) {
+        renderCommandBlock(it as CommandItem, ctx, out)
+        return
+      }
       for (const l of wrap(it.text, w - 2).slice(0, 4))
         out.push({
           segs: [
@@ -554,6 +573,10 @@ export function renderItem(it: FeedItem, ctx: RenderCtx, out: Line[], nextTs?: n
       renderTodo(it, ctx, out)
       return
     case "note":
+      if (isCommandItem(it)) {
+        renderCommandBlock(it as CommandItem, ctx, out)
+        return
+      }
       out.push({
         segs: [
           { text: "· ", fg: t.textMuted },
@@ -707,6 +730,23 @@ function renderTool(it: Extract<FeedItem, { kind: "tool" }>, ctx: RenderCtx, out
   const w = Math.max(8, ctx.width)
   const claude = ctx.look === "claude"
   const indent = it.parentId ? "  " : ""
+  // a folded wait: one compact row (verbose draws every call as it is)
+  const wait = ctx.verbose || ctx.rawWaits ? undefined : waitRow(it, ctx.now ?? Date.now())
+  if (wait) {
+    out.push(
+      clipLine(
+        {
+          segs: [
+            { text: `${indent}${claude ? "● " : "• "}`, fg: wait.done ? t.success : t.textMuted },
+            { text: wait.label, fg: t.toolName, bold: true },
+            { text: ` ${wait.detail}`, fg: t.toolArgs },
+          ],
+        },
+        w,
+      ),
+    )
+    return
+  }
   const baton = batonToolTitle(it)
   let name: string
   let args: string
@@ -1060,7 +1100,7 @@ export function identityLines(agent: AgentView, ctx: { theme: ResolvedTheme; gly
   const values: Record<string, string | undefined> = {
     adapter: undefined,
     version: agent.version ? `v${agent.version.replace(/^v/, "")}` : undefined,
-    model: agent.model,
+    model: modelWithEffort(agent.model, agent.effort),
     dir,
     approval: agent.approval,
     role: agent.role,

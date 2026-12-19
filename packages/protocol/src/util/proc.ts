@@ -309,8 +309,19 @@ export async function runCapture(
     pipeGraceMs?: number
     /** Keep only the last this many bytes of each stream (`dropped`: how many were let go). */
     maxBytes?: number
+    /** Aborting ends the command's whole process tree (`aborted` in the result). */
+    signal?: AbortSignal
+    /** The child's pid once it started (e.g. to put it in a Windows job). */
+    onSpawn?: (pid: number) => void
+    /**
+     * POSIX: once the command exits, end what is left of its process group (a test runner whose
+     * shell was killed must not run on as an orphan).
+     */
+    reap?: boolean
+    /** Written to the command's stdin (then closed); default: no stdin. */
+    input?: string
   } = {},
-): Promise<{ code: number | null; stdout: string; stderr: string; timedOut: boolean; dropped?: number }> {
+): Promise<{ code: number | null; stdout: string; stderr: string; timedOut: boolean; aborted?: boolean; dropped?: number }> {
   const run = spawnable(cmd)
   const proc = Bun.spawn(run.cmd, {
     ...run.opts,
@@ -318,18 +329,32 @@ export async function runCapture(
     env: { ...process.env, PATH: augmentedPath(), ...opts.env },
     stdout: "pipe",
     stderr: "pipe",
-    stdin: "ignore",
+    stdin: opts.input === undefined ? "ignore" : Buffer.from(opts.input),
     detached: !IS_WINDOWS,
   })
+  opts.onSpawn?.(proc.pid)
   const out = collect(proc.stdout, opts.maxBytes)
   const err = collect(proc.stderr, opts.maxBytes)
   let timedOut = false
+  let aborted = false
   const timer = setTimeout(() => {
     timedOut = true
     void killProcessTree(proc.pid, "SIGKILL")
   }, opts.timeoutMs ?? 10_000)
+  const onAbort = () => {
+    aborted = true
+    void killProcessTree(proc.pid, "SIGKILL")
+  }
+  if (opts.signal?.aborted) onAbort()
+  else opts.signal?.addEventListener("abort", onAbort, { once: true })
   const code = await proc.exited
   clearTimeout(timer)
+  opts.signal?.removeEventListener("abort", onAbort)
+  // the group outlives its leader while members remain, so its id isn't reused meanwhile
+  if (opts.reap && !IS_WINDOWS)
+    try {
+      process.kill(-proc.pid, "SIGKILL")
+    } catch {}
   const pipes = Promise.all([out.done, err.done])
   let graceTimer: ReturnType<typeof setTimeout> | undefined
   const drained = await Promise.race([
@@ -344,7 +369,7 @@ export async function runCapture(
     err.cancel()
   }
   const dropped = out.dropped() + err.dropped()
-  return { code, stdout: out.text(), stderr: err.text(), timedOut, ...(dropped ? { dropped } : {}) }
+  return { code, stdout: out.text(), stderr: err.text(), timedOut, ...(aborted ? { aborted } : {}), ...(dropped ? { dropped } : {}) }
 }
 
 export function parseVersion(s: string): string | undefined {

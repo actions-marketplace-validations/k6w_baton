@@ -8,11 +8,13 @@ import { loadTheme } from "@batonsh/themes"
 import { createCliRenderer, type Selection } from "@opentui/core"
 import { render } from "@opentui/solid"
 import { App } from "./App.tsx"
+import { onBtwEvent } from "./btw-state.ts"
 import { copyText } from "./clipboard.ts"
 import { UiContext } from "./context.ts"
 import { Replay, replayState } from "./replay.ts"
 import { playSound } from "./sound.ts"
 import { createUiState, notableEvent } from "./state.ts"
+import { maskText } from "./ui/mask.ts"
 
 export interface RunTuiOptions {
   client: BatonClient
@@ -66,12 +68,30 @@ export async function runTui(opts: RunTuiOptions): Promise<RunTuiResult> {
   const exited = new Promise<RunTuiResult>((r) => {
     resolveExit = r
   })
+  let exiting = false
   const exit = (o: RunTuiResult) => {
+    if (exiting) return
+    exiting = true
     replay?.dispose()
     ui.dispose()
     renderer.destroy()
     resolveExit(o)
   }
+  // The window closed, the terminal went away, the process was asked to end. The renderer's own
+  // handlers only restore the terminal and leave the process running (with its daemon connection
+  // open), so end the session here: closing Baton stops the team unless it runs in the background.
+  const hangup = () => {
+    if (exiting) return
+    // a replay has nothing to stop: leave the process (its daemon notices the lost session itself)
+    if (replay) {
+      exit({ shutdown: false })
+      process.exit(0)
+    }
+    exit({ shutdown: !opts.config.daemon.background })
+  }
+  const signals: NodeJS.Signals[] = ["SIGHUP", "SIGTERM", "SIGBREAK" as NodeJS.Signals]
+  for (const sig of signals) process.on(sig, hangup)
+  renderer.on("destroy", hangup)
   ui.requestReplay = (runId, atSeq) => exit({ shutdown: false, replay: runId, ...(atSeq !== undefined ? { replayAt: atSeq } : {}) })
   // forks go to the live daemon, replay or not
   ui.forkRun = (p) => opts.client.call("run.fork", p)
@@ -89,6 +109,8 @@ export async function runTui(opts: RunTuiOptions): Promise<RunTuiResult> {
   const off = opts.live ? opts.live.onEvent((e: BatonEvent) => onLiveEvent(e)) : () => {}
   const workers = new WorkerNotifier(ui.config.ui.notify)
   function onLiveEvent(e: BatonEvent) {
+    // `/btw` side answers: their own panel, opened when a question is asked (never an agent's feed)
+    if (onBtwEvent(ui, e)) return
     ui.bump()
     // shared runs: say when someone starts or stops watching
     if (e.type === "run.presence") {
@@ -108,7 +130,8 @@ export async function runTui(opts: RunTuiOptions): Promise<RunTuiResult> {
     if (notice) {
       const how = shouldNotify(notice, ui.config.notify, ui.termFocused(), focusMode)
       if (focusMode && !how.desktop && !how.sound && notice.kind !== "approval") ui.holdForFocus()
-      if (how.desktop) renderer.triggerNotification(notice.body, notice.title)
+      // streamer mode: a desktop notification is on screen too
+      if (how.desktop) renderer.triggerNotification(maskText(notice.body), maskText(notice.title))
       if (how.sound) playSound(notice.kind, ui.config.notify)
       else if (how.bell) process.stdout.write("\x07")
     }
@@ -153,6 +176,7 @@ export async function runTui(opts: RunTuiOptions): Promise<RunTuiResult> {
     }
   }
   const result = await exited
+  for (const sig of signals) process.off(sig, hangup)
   off()
   offClose()
   return result

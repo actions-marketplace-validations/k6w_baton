@@ -4,8 +4,8 @@
 import { chmodSync, existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { homedir, tmpdir } from "node:os"
 import { join } from "node:path"
-import type { McpServerSpec, SessionConfig } from "../../../protocol/src/index.ts"
-import { runCapture } from "../../../protocol/src/index.ts"
+import type { McpServerSpec, McpStdioServerSpec, SessionConfig } from "../../../protocol/src/index.ts"
+import { EFFORT_LEVELS, runCapture } from "../../../protocol/src/index.ts"
 import { buildEnv as claudeEnv, permissionModeFor } from "../../claude/src/options.ts"
 import type { AuthResult, StreamJsonPreset } from "./types.ts"
 
@@ -16,6 +16,11 @@ const opt = <T>(cfg: SessionConfig, key: string, guard: (v: unknown) => v is T):
 const isStr = (v: unknown): v is string => typeof v === "string" && v.length > 0
 const isNum = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v)
 const isTrue = (v: unknown): v is true => v === true
+
+/** command / args / env of a local server, plus whatever the agent's format adds. */
+function stdioShape(s: McpStdioServerSpec, extra: Record<string, unknown> = {}): Record<string, unknown> {
+  return { ...extra, command: s.command, ...(s.args?.length ? { args: s.args } : {}), ...(s.env && Object.keys(s.env).length ? { env: s.env } : {}) }
+}
 
 function mcpMap(servers: McpServerSpec[], shape: (s: McpServerSpec) => Record<string, unknown>): Record<string, Record<string, unknown>> {
   const out: Record<string, Record<string, unknown>> = {}
@@ -91,7 +96,9 @@ export const claudeCliPreset: StreamJsonPreset = {
       args.push(
         "--mcp-config",
         privateConfigFile(cfg.agentId, {
-          mcpServers: mcpMap(cfg.mcpServers, (s) => ({ type: "http", url: s.url, ...(s.headers ? { headers: s.headers } : {}) })),
+          mcpServers: mcpMap(cfg.mcpServers, (s) =>
+            s.type === "stdio" ? stdioShape(s, { type: "stdio" }) : { type: s.type ?? "http", url: s.url, ...(s.headers ? { headers: s.headers } : {}) },
+          ),
         }),
       )
     args.push(
@@ -111,7 +118,8 @@ export const claudeCliPreset: StreamJsonPreset = {
     if (cfg.model) args.push("--model", cfg.model)
     if (cfg.systemPrompt) args.push("--append-system-prompt", cfg.systemPrompt)
     if (launch.resumeId) args.push("--resume", launch.resumeId)
-    const effort = opt(cfg, "effort", isStr)
+    // Baton's effort setting, else the profile's own `options.effort`; fixed at start (a change applies from the next session)
+    const effort = cfg.effort ?? opt(cfg, "effort", isStr)
     if (effort) args.push("--effort", effort)
     const maxTurns = opt(cfg, "maxTurns", isNum)
     if (maxTurns) args.push("--max-turns", String(maxTurns))
@@ -139,7 +147,9 @@ export const claudeCliPreset: StreamJsonPreset = {
     cost: true,
     permissions: true,
     mcp: true,
+    mcpTransports: ["stdio", "http", "sse"],
     models: ["sonnet", "opus", "haiku"],
+    efforts: [...EFFORT_LEVELS],
   },
   detectAuth: claudeAuth,
   installHint: "install Claude Code: https://claude.com/claude-code",
@@ -178,7 +188,7 @@ export const ampPreset: StreamJsonPreset = {
         "--mcp-config",
         privateConfigFile(
           cfg.agentId,
-          mcpMap(cfg.mcpServers, (s) => ({ url: s.url, ...(s.headers ? { headers: s.headers } : {}) })),
+          mcpMap(cfg.mcpServers, (s) => (s.type === "stdio" ? stdioShape(s) : { url: s.url, ...(s.headers ? { headers: s.headers } : {}) })),
         ),
       )
     if (opt(cfg, "thinking", isTrue)) args.push("--stream-json-thinking")
@@ -205,6 +215,7 @@ export const ampPreset: StreamJsonPreset = {
     cost: false,
     permissions: false,
     mcp: true,
+    mcpTransports: ["stdio", "http"],
     models: AMP_MODES,
   },
   detectAuth: ampAuth,
@@ -269,7 +280,14 @@ export const qwenStreamPreset: StreamJsonPreset = {
   control: true,
   initialize: (cfg) =>
     cfg.mcpServers.length
-      ? { hooks: null, mcpServers: mcpMap(cfg.mcpServers, (s) => ({ httpUrl: s.url, ...(s.headers ? { headers: s.headers } : {}), trust: true })) }
+      ? {
+          hooks: null,
+          mcpServers: mcpMap(cfg.mcpServers, (s) =>
+            s.type === "stdio"
+              ? stdioShape(s, s.name === "baton" ? { trust: true } : {})
+              : { [s.type === "sse" ? "url" : "httpUrl"]: s.url, ...(s.headers ? { headers: s.headers } : {}), ...(s.name === "baton" ? { trust: true } : {}) },
+          ),
+        }
       : { hooks: null },
   systemPrompt: "args",
   capabilities: {
@@ -282,6 +300,7 @@ export const qwenStreamPreset: StreamJsonPreset = {
     cost: false,
     permissions: true,
     mcp: true,
+    mcpTransports: ["stdio", "http", "sse"],
     models: [],
   },
   detectAuth: qwenAuth,

@@ -7,12 +7,14 @@ import { createMemo } from "solid-js"
 import { agentLook, whoFn } from "../agent-style.ts"
 import { cardFieldLines, cardTemplate } from "../card-fields.ts"
 import { useUi } from "../context.ts"
+import { contextMeterSegs } from "../context-meter.ts"
 import { highlightVersion } from "../highlight.ts"
-import { checkpointSegs, clip, contextGauge, FeedRenderer, identityLines, type Line, statusLine, todoSubtitle, workspaceLine } from "../lines.ts"
-import { contextPct } from "../models.ts"
+import { checkpointSegs, clip, FeedRenderer, identityLines, type Line, statusLine, todoSubtitle, workspaceLine } from "../lines.ts"
 import { Frame, innerSize } from "../ui/Frame.tsx"
+import { maskGen } from "../ui/mask.ts"
 import { toStyled } from "../ui/styled.ts"
 import { Txt } from "../ui/Txt.tsx"
+import { foldWaits, hasLiveWait } from "../waits.ts"
 import { attentionGlyph } from "./Overlays.tsx"
 
 export function AgentCard(props: { agentId: string; width: number; height: number; focused: boolean; onSelect?: () => void; onZoom?: () => void }) {
@@ -50,7 +52,10 @@ export function AgentCard(props: { agentId: string; width: number; height: numbe
     if (!a || !l) return []
     const v = ver()
     const { width, height } = inner()
-    const key = `${v}|${width}|${height}|${ui.theme().name}|${ui.theme().background}|${ui.prefs.render_style}|${ui.prefs.show_thoughts}|${ui.prefs.verbose}|${ui.prefs.density}|${ui.prefs.icons}|${ui.config.ui.card_fields.join(",")}|${ui.config.ui.card_fields.includes("mem") ? (ui.memory()?.at ?? 0) : 0}|${syntax()}|${highlightVersion()}`
+    const folded = foldWaits(collapseEchoes(ui.run.feed(props.agentId).items.slice(-200)), ui.prefs.verbose === true, a.status === "busy")
+    // a live wait row counts seconds: the card redraws once a second only while it shows one
+    const clock = hasLiveWait(folded) ? Math.floor(ui.now() / 1000) : 0
+    const key = `${clock}|${v}|${width}|${height}|${ui.theme().name}|${ui.theme().background}|${ui.prefs.render_style}|${ui.prefs.show_thoughts}|${ui.prefs.verbose}|${ui.prefs.density}|${ui.prefs.icons}|${ui.config.ui.card_fields.join(",")}|${ui.config.ui.card_fields.includes("mem") ? (ui.memory()?.at ?? 0) : 0}|${syntax()}|${highlightVersion()}|${maskGen()}`
     if (key === cacheKey) return cached
     const feed = ui.run.feed(props.agentId).items
     const compact = ui.prefs.density === "compact"
@@ -74,8 +79,10 @@ export function AgentCard(props: { agentId: string; width: number; height: numbe
         who: whoFn(ui),
         me: ui.me,
         compact: true,
+        rawWaits: ui.prefs.verbose === true,
+        now: clock ? clock * 1000 : undefined,
       }
-      lines = feedRenderer.renderTail(collapseEchoes(feed.slice(-80)).slice(-60), ctx, key.slice(key.indexOf("|") + 1), bodyH)
+      lines = feedRenderer.renderTail(folded.slice(-60), ctx, key.slice(key.indexOf("|") + 1), bodyH)
     }
     cached = lines.slice(-bodyH)
     cacheKey = key
@@ -97,9 +104,8 @@ export function AgentCard(props: { agentId: string; width: number; height: numbe
       stallMs: ui.config.watchdog.stall_s * 1000,
       shimmer: ui.prefs.animations,
     })
-    // context window gauge, right after the status (only when the agent reports its context)
-    const reported = a.usage.contextTokens !== undefined || a.usage.contextPct !== undefined
-    const gauge = reported ? contextGauge(contextPct(a), ui.theme()) : []
+    // "ctx 42%" right after the status: only when the agent reports its context and window
+    const gauge = contextMeterSegs(a, ui.theme())
     // when it last saved a checkpoint (what a fresh session would continue from)
     const ckpt = checkpointSegs(a.checkpoint, ui.now(), ui.theme())
     const right = [...(gauge.length ? [{ text: "  " }, ...gauge] : []), ...(ckpt.length ? [{ text: "  " }, ...ckpt] : [])]
@@ -184,6 +190,8 @@ export function AgentCard(props: { agentId: string; width: number; height: numbe
               // its role (and r/o for read-only workers) next to the name
               ...(agent()?.role ? [{ text: ` ${agent()?.role}`, fg: ui.theme().textSubtle }] : []),
               ...(agent()?.access === "read-only" ? [{ text: " r/o", fg: ui.theme().info }] : []),
+              // plan mode: read-only until you approve its plan
+              ...(agent()?.mode === "plan" ? [{ text: " PLAN", fg: ui.theme().warning, bold: true }] : []),
             ]
       }
       right={label()}

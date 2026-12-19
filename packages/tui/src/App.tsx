@@ -19,10 +19,13 @@ import {
 import { FRAME_STYLES, listThemes, loadTheme, matchStyle, STYLES, type StylePrefs } from "@batonsh/themes"
 import { onBlur, onFocus, useKeyboard, useRenderer, useTerminalDimensions } from "@opentui/solid"
 import { createEffect, createMemo, Match, onCleanup, Show, Switch } from "solid-js"
+import { detectedAgents } from "./agents.ts"
 import { AUTONOMY_CYCLE, AUTONOMY_INFO, type Autonomy } from "./autonomy.ts"
+import { btwStore } from "./btw-state.ts"
 import { copyText } from "./clipboard.ts"
 import { completions, LOCAL_COMMANDS } from "./completion.ts"
 import { AgentList } from "./components/AgentList.tsx"
+import { BtwOverlay } from "./components/Btw.tsx"
 import { CompareOverlay } from "./components/Compare.tsx"
 import { CostsOverlay } from "./components/Costs.tsx"
 import { DockPane } from "./components/Dock.tsx"
@@ -33,9 +36,10 @@ import { HistoryOverlay } from "./components/History.tsx"
 import { LayoutPicker } from "./components/LayoutPicker.tsx"
 import { DoctorOverlay, GuideOverlay, InitOverlay, RecipesOverlay, WelcomeOverlay } from "./components/Learn.tsx"
 import { exportThemeFile, StylePicker, ThemePicker } from "./components/Looks.tsx"
-import { Orchestrator } from "./components/Orchestrator.tsx"
+import { isShellPass, Orchestrator } from "./components/Orchestrator.tsx"
 import { CommandPalette, HelpOverlay, Inbox, type PaletteItem, Toasts, TodosOverlay } from "./components/Overlays.tsx"
 import { PeekOverlay } from "./components/Peek.tsx"
+import { ProcessesView } from "./components/Processes.tsx"
 import { parseShareArgs, RemoteOverlay } from "./components/Remote.tsx"
 import { ReplayBar } from "./components/ReplayBar.tsx"
 import { ScoresOverlay } from "./components/Scores.tsx"
@@ -47,14 +51,19 @@ import { ZoomView } from "./components/ZoomView.tsx"
 import { useUi } from "./context.ts"
 import type { DigestJump } from "./digest.ts"
 import { clippedMessages, latestResult, resultsByAgent } from "./full-result.ts"
+import { editMemory, loginInApp } from "./inapp.ts"
+import { composerConfig } from "./input-history.ts"
 import { CHORD_PENDING, type KeyContext } from "./keymap.ts"
 import { applyLayoutPreset, currentPreset, cycleLayoutPreset, deleteLayoutPreset, presetNames, saveLayoutPreset } from "./layout-presets.ts"
 import { MemoryPoller, memoryInUse } from "./memory.ts"
 import { loadOnboarding, saveOnboarding } from "./onboarding.ts"
+import "./chrome-commands.ts"
 import { extraPaletteItems, withPreviews } from "./palette-items.ts"
+import { setPsFilter } from "./processes.ts"
 import { tabTitle } from "./run-title.ts"
 import type { Prefs } from "./state.ts"
 import { buildSystemTheme } from "./system-theme.ts"
+import { maskText } from "./ui/mask.ts"
 
 const debugKeys = process.env.BATON_DEBUG_KEYS
 
@@ -63,18 +72,17 @@ const ICON_MODES: Prefs["icons"][] = ["auto", "unicode", "nerd", "ascii"]
 const BORDERS: Prefs["border"][] = ["rounded", "single", "heavy", "double", "ascii", "none"]
 const STYLE_KEYS = Object.keys(STYLES[0]!.prefs) as (keyof StylePrefs)[]
 
-// TUI-only slash commands (they show up in the completion popup like the others)
-const CHROME_COMMANDS: Record<string, string> = {
-  doctor: "/doctor — check your terminal, agents, logins and config (fix-it keys)",
-  init: "/init — set up this project (baton init), then keep or discard what it wrote",
-  vim: "/vim — vim-style normal / insert modes in the message box (toggle)",
-  verbose: "/verbose — verbose transcripts: thoughts, full tool output (ctrl+o)",
-  todos: "/todos — every agent's todo list (alt+t)",
-}
-for (const [k, v] of Object.entries(CHROME_COMMANDS)) if (!(k in LOCAL_COMMANDS)) LOCAL_COMMANDS[k] = v
-
 export function App(props: { onExit: (opts: { shutdown: boolean }) => void }) {
   const ui = useUi()
+  /** Leave the team working: the daemon stops shutting itself down with this session. */
+  const detach = () => {
+    ui.toast("leaving the team working in the background · baton re-attaches · baton stop ends it")
+    const done = () => props.onExit({ shutdown: false })
+    if (!ui.client) return done()
+    void ui.client.detach().then(done, done)
+  }
+  /** Closing Baton stops everything (agents, their tools); `daemon.background` makes it a detach. */
+  const leave = () => (ui.config.daemon.background ? detach() : props.onExit({ shutdown: true }))
   const renderer = useRenderer()
   const dims = useTerminalDimensions()
 
@@ -362,7 +370,9 @@ export function App(props: { onExit: (opts: { shutdown: boolean }) => void }) {
     ui.version()
     if (!ui.config.ui.tab_title) return
     const n = urgentCount(attentionItems(ui.run))
-    const title = tabTitle({ urgent: n, projectName: ui.run.projectName, title: ui.run.title })
+    // streamer mode: the tab title is on screen too (maskText reads the pref, so a toggle re-runs this)
+    // (masked before tabTitle clips it: a clipped "bob@cor…" would no longer look like an email)
+    const title = tabTitle({ urgent: n, projectName: maskText(ui.run.projectName), title: ui.run.title && maskText(ui.run.title) })
     if (title !== lastTitle) {
       lastTitle = title
       // must not run inside a render phase (OpenTUI session control) — defer to the next tick
@@ -408,7 +418,7 @@ export function App(props: { onExit: (opts: { shutdown: boolean }) => void }) {
           ui.setInput("")
           break
         }
-        props.onExit({ shutdown: true })
+        leave()
         break
       case "app.shutdown":
         props.onExit({ shutdown: true })
@@ -463,8 +473,16 @@ export function App(props: { onExit: (opts: { shutdown: boolean }) => void }) {
       case "mem.open":
         ui.setOverlay("mem")
         break
+      case "ps.open":
+        setPsFilter(undefined)
+        ui.setOverlay("ps")
+        break
       case "plandoc.open":
         ui.setOverlay("planmd")
+        break
+      case "btw.open":
+        if (btwStore(ui).thread()) ui.setOverlay("btw")
+        else ui.toast("no side answer yet — /btw [@agent] <question>")
         break
       case "result.open": {
         const a = ui.focus().kind === "agent" ? focusedAgent() : undefined
@@ -593,6 +611,7 @@ export function App(props: { onExit: (opts: { shutdown: boolean }) => void }) {
       case "zoom.nextTool":
       case "zoom.prevTool":
       case "zoom.expandAll":
+      case "zoom.processes":
         ui.zoomAction()?.(id)
         break
       case "input.historySearch":
@@ -642,6 +661,12 @@ export function App(props: { onExit: (opts: { shutdown: boolean }) => void }) {
       }
       case "toggle.bus":
         setPref("show_bus", !ui.prefs.show_bus)
+        break
+      case "toggle.streamer":
+        setPref("streamer", !ui.prefs.streamer)
+        ui.toast(
+          ui.prefs.streamer ? "streamer mode on: secrets, emails, IPs, phone numbers and your paths are masked; share links hidden" : "streamer mode off",
+        )
         break
       case "toggle.thoughts":
         setPref("show_thoughts", !ui.prefs.show_thoughts)
@@ -762,8 +787,25 @@ export function App(props: { onExit: (opts: { shutdown: boolean }) => void }) {
         break
       case "style":
         if (!arg) ui.setOverlay("style")
-        else applyStyle(arg)
+        else if (STYLES.some((x) => x.name === arg.split(/\s+/)[0])) applyStyle(arg)
+        else return false // an output style (/style concise, /style off …): the daemon's
         break
+      case "memory": {
+        // only `edit` needs the terminal; the rest is the daemon's
+        if (!/^(edit|open)$/i.test(arg)) return false
+        void editMemory(ui.run.projectRoot || process.cwd(), { renderer, editor: { configured: composerConfig(ui.config.ui).editor || undefined } })
+          .then((m) => ui.report("/memory edit", m))
+          .catch((e: unknown) => ui.toast(e instanceof Error ? e.message : String(e), "warn"))
+        break
+      }
+      case "login": {
+        const client = ui.client
+        if (!arg || !client) return false // the list (or no daemon connection): the daemon answers
+        void loginInApp(client, arg.split(/\s+/)[0] as string, { renderer })
+          .then((r) => ui.report(`/login ${arg}`, r.message, r.level))
+          .catch((e: unknown) => ui.toast(e instanceof Error ? e.message : String(e), "error"))
+        break
+      }
       case "background":
         if (arg === "theme" || arg === "terminal") setPref("background", arg)
         else run("toggle.background")
@@ -777,6 +819,11 @@ export function App(props: { onExit: (opts: { shutdown: boolean }) => void }) {
         break
       case "thoughts":
         run("toggle.thoughts")
+        break
+      case "streamer":
+        if (arg && arg !== "on" && arg !== "off") ui.toast("/streamer [on|off]", "warn")
+        else if (!arg || (arg === "on") !== ui.prefs.streamer) run("toggle.streamer")
+        else ui.toast(`streamer mode is already ${arg}`)
         break
       case "zoom": {
         const a = ui.run.findAgent(arg)
@@ -796,9 +843,14 @@ export function App(props: { onExit: (opts: { shutdown: boolean }) => void }) {
       case "costs":
         ui.setOverlay("costs")
         break
+      case "clean": {
+        const dryRun = /^(dry|--dry-run|-n)$/.test(arg)
+        void call(ui.client?.call("storage.clean", { dryRun }), (r) => ui.report(`/clean${arg ? ` ${arg}` : ""}`, r.summary))
+        break
+      }
       case "budget": {
         if (!arg) {
-          ui.toast(formatBudget(budgetView(ui.run.budgetUsd ?? ui.config.budget.run_usd, ui.run.totals.costUsd)))
+          ui.report("/budget", formatBudget(budgetView(ui.run.budgetUsd ?? ui.config.budget.run_usd, ui.run.totals.costUsd)))
           break
         }
         const usd = Number(arg.replace(/^\$/, ""))
@@ -821,6 +873,11 @@ export function App(props: { onExit: (opts: { shutdown: boolean }) => void }) {
       case "mem":
         ui.setOverlay("mem")
         break
+      case "ps":
+      case "processes":
+        setPsFilter(arg || undefined)
+        ui.setOverlay("ps")
+        break
       case "result":
         openFullResult(arg || undefined)
         break
@@ -829,6 +886,11 @@ export function App(props: { onExit: (opts: { shutdown: boolean }) => void }) {
         break
       case "planmd":
         ui.setOverlay("planmd")
+        break
+      case "permissions":
+        // with arguments it's the daemon's (/permissions add …, remove, allow)
+        if (arg) return false
+        ui.setOverlay("permissions")
         break
       case "away":
         void openDigest(ui, Date.now() - (Number(arg) > 0 ? Number(arg) : 30) * 60_000)
@@ -879,7 +941,7 @@ export function App(props: { onExit: (opts: { shutdown: boolean }) => void }) {
         break
       case "share":
         void call(ui.client?.call("remote.share", { ...parseShareArgs(arg), sharedBy: ui.me || undefined }), (r) => {
-          const via = copyText(renderer, r.url)
+          const via = copyText(renderer, r.url, { raw: true })
           // the loud part first: a link nobody else can open, or one sent in the clear
           const risk = r.warnings.find((w) => /only works on this machine|Plain HTTP/.test(w))
           ui.toast(
@@ -926,7 +988,10 @@ export function App(props: { onExit: (opts: { shutdown: boolean }) => void }) {
         moveSession(arg)
         break
       case "quit":
-        props.onExit({ shutdown: false })
+        leave()
+        break
+      case "detach":
+        detach()
         break
       case "shutdown":
         props.onExit({ shutdown: true })
@@ -961,9 +1026,19 @@ export function App(props: { onExit: (opts: { shutdown: boolean }) => void }) {
 
   /** `!!command`: runs in the project root; shown in the orchestrator pane while it runs and after. */
   const runShell = (text: string) => {
-    const command = text.trim().slice(2).trim()
+    const t = text.trim()
+    const command = (t.startsWith("!!") ? t.slice(2) : t.slice(1)).trim()
     const id = `sh_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`
-    const item: FeedItem = { kind: "tool", id, toolKind: "execute", name: "shell", title: `! ${command}`, status: "in_progress", diffs: [], ts: Date.now() }
+    const item: FeedItem = {
+      kind: "tool",
+      id,
+      toolKind: "execute",
+      name: "shell",
+      title: `${t.startsWith("$") ? "$" : "!"} ${command}`,
+      status: "in_progress",
+      diffs: [],
+      ts: Date.now(),
+    }
     const update = (patch: Partial<Extract<FeedItem, { kind: "tool" }>>) =>
       ui.setShellRuns((list) => list.map((x) => (x.id === id && x.kind === "tool" ? { ...x, ...patch } : x)))
     if (command) ui.setShellRuns((list) => [...list.slice(-49), item])
@@ -983,11 +1058,20 @@ export function App(props: { onExit: (opts: { shutdown: boolean }) => void }) {
     const lead = text.trimStart()
     ui.noteUse(opts.plain ? "input.submit" : lead.startsWith("/") ? "input.slash" : lead.startsWith("@") ? "input.mention" : "input.submit")
     if (!opts.plain && localCommand(text)) return
-    if (!opts.plain && text.trim().startsWith("!!")) return runShell(text)
+    if (!opts.plain && (text.trim().startsWith("!!") || isShellPass(text))) return runShell(text)
     // a message shows up through the daemon's input.pending / input.delivered events (pending until the agent has it)
-    void call(ui.client?.submit(text, undefined, opts), (r) => {
-      if (r.output) ui.toast(r.output)
-    })
+    const shown = text.trim()
+    const isCommand = !opts.plain && shown.startsWith("/")
+    ui.client?.submit(text, undefined, opts).then(
+      (r) => {
+        if (r.output) ui.report(shown, r.output)
+      },
+      (e: unknown) => {
+        const msg = e instanceof Error ? e.message : String(e)
+        if (isCommand) ui.report(shown, msg, "error")
+        else ui.toast(msg, "error")
+      },
+    )
   }
 
   // ───────────────────────────── keyboard ─────────────────────────────
@@ -1000,6 +1084,13 @@ export function App(props: { onExit: (opts: { shutdown: boolean }) => void }) {
         debugKeys,
         `${Date.now()} key=${key.name} seq=${JSON.stringify(key.sequence)} overlay=${ui.overlay()} focus=${ui.focus().kind} zoom=${ui.zoomed()}\n`,
       )
+    // ctrl+c while a `$` / `!!` command runs stops it (and nothing else)
+    if (key.ctrl && key.name === "c" && !key.meta && !key.shift && ui.shellRuns().some((x) => x.kind === "tool" && x.status === "in_progress")) {
+      key.preventDefault?.()
+      void ui.client?.submit("!shell").catch(() => {})
+      ui.toast("stopping the shell command…")
+      return
+    }
     // ctrl+c again right after "press ctrl+c again to quit": quit and stop everything. Only after that
     // warning: a ctrl+c that closed an overlay, cleared the input or left a text box doesn't arm it.
     if (key.ctrl && key.name === "c" && !key.meta && !key.shift) {
@@ -1007,7 +1098,7 @@ export function App(props: { onExit: (opts: { shutdown: boolean }) => void }) {
       lastCtrlC = 0
       if (armed) {
         key.preventDefault?.()
-        props.onExit({ shutdown: true })
+        leave()
         return
       }
     }
@@ -1075,7 +1166,11 @@ export function App(props: { onExit: (opts: { shutdown: boolean }) => void }) {
     if (typing && contexts[0] === "input" && id !== "orch.interrupt" && !special) return
     if (id === "app.quit" && !ui.input()) {
       lastCtrlC = Date.now()
-      ui.toast("press ctrl+c again to quit and stop all agents · /quit leaves them running")
+      ui.toast(
+        ui.config.daemon.background
+          ? "press ctrl+c again to quit (the team keeps working in the background)"
+          : "press ctrl+c again to quit and stop all agents · /detach leaves them working",
+      )
       return
     }
     key.preventDefault?.()
@@ -1119,7 +1214,12 @@ export function App(props: { onExit: (opts: { shutdown: boolean }) => void }) {
     for (const f of FRAME_STYLES) items.push({ id: `frame:${f}`, label: `Frame: ${f}`, run: () => setPref("frame", f) })
     for (const m of ["normal", "ask", "auto", "yolo"] as const)
       items.push({ id: `autonomy:${m}`, label: `Autonomy: ${AUTONOMY_INFO[m].label}`, detail: AUTONOMY_INFO[m].blurb, run: () => setAutonomy(m) })
-    const adapters = ["claude", "codex", "opencode", "gemini", "cursor", "copilot", ...Object.keys(ui.config.agents)]
+    // installed agents (before detection arrives, the well-known ones), plus your profiles
+    const found = detectedAgents(ui.client).filter((a) => a.installed && a.id !== "mock")
+    const adapters = [
+      ...(found.length ? found.map((a) => a.id) : ["claude", "codex", "opencode", "gemini", "cursor", "copilot"]),
+      ...Object.keys(ui.config.agents),
+    ]
     for (const a of [...new Set(adapters)])
       items.push({ id: `spawn:${a}`, label: `Spawn: ${a}`, detail: "start a new agent", run: () => submit(`/spawn ${a}`) })
     items.push({ id: "merge-all", label: "Merge all worker changes", detail: "/merge all", run: () => submit("/merge all") })
@@ -1256,6 +1356,9 @@ export function App(props: { onExit: (opts: { shutdown: boolean }) => void }) {
             }}
           />
         </Match>
+        <Match when={ui.overlay() === "btw"}>
+          <BtwOverlay store={btwStore(ui)} onClose={() => ui.setOverlay(null)} />
+        </Match>
         <Match when={ui.overlay() === "result" && ui.fullResult()}>
           <FullResultOverlay target={ui.fullResult()!} onClose={() => ui.setOverlay(null)} />
         </Match>
@@ -1386,6 +1489,9 @@ export function App(props: { onExit: (opts: { shutdown: boolean }) => void }) {
         </Match>
       </Switch>
       <TeamViews onJump={digestJump} />
+      <Show when={ui.overlay() === "ps"}>
+        <ProcessesView onClose={() => ui.setOverlay(null)} />
+      </Show>
     </box>
   )
 }

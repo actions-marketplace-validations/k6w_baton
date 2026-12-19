@@ -15,9 +15,23 @@ import {
   type SDKUserMessage,
 } from "@anthropic-ai/claude-agent-sdk"
 import type { AgentAdapter, AgentEvent, AgentSession, DetectResult, ModelDetail, PermissionOptionKind, PromptInput, SessionConfig } from "@batonsh/protocol"
-import { AsyncQueue, DEFAULT_PERMISSION_OPTIONS, deferred, defineAdapter, newId, parseVersion, runCapture } from "@batonsh/protocol"
+import {
+  AsyncQueue,
+  DEFAULT_PERMISSION_OPTIONS,
+  deferred,
+  defineAdapter,
+  EFFORT_LEVELS,
+  killProcessTree,
+  newId,
+  parseVersion,
+  runCapture,
+} from "@batonsh/protocol"
+import { ForkPoint, forkAnswer } from "./btw.ts"
+import { claudeUserContent } from "./images.ts"
 import { cachedModels, FALLBACK_MODELS, probeModels, readModels } from "./models.ts"
-import { baseOptions, buildEnv, permissionModeFor, resolveBinary } from "./options.ts"
+import { baseOptions, buildEnv, mcpConfigOverrideWarning, permissionModeFor, resolveBinary } from "./options.ts"
+import { PLAN_CHANGES_MESSAGE, PLAN_OPTIONS, PLAN_TOOL, planText, ruleFromSuggestions } from "./plan.ts"
+import { removePrivateMcpFile } from "./private-mcp.ts"
 import { ASK_TOOL, askUser, cancelQuestions, type QuestionHost } from "./questions.ts"
 import { carrySession, claudeConfigDir, SESSION_NOT_FOUND } from "./session.ts"
 import { treeSpawner } from "./spawn.ts"
@@ -25,6 +39,8 @@ import { ClaudeTranslator } from "./translator.ts"
 
 export { cachedModels, FALLBACK_MODELS, probeModels, readModels, resetModelCache, toDetails } from "./models.ts"
 export { baseOptions, buildEnv, permissionModeFor } from "./options.ts"
+export { PLAN_OPTIONS as CLAUDE_PLAN_OPTIONS, ruleFromSuggestions } from "./plan.ts"
+export { sweepStaleMcpDirs } from "./private-mcp.ts"
 export { askUser, cleanAnswers, parseQuestions } from "./questions.ts"
 export { ClaudeTranslator } from "./translator.ts"
 
@@ -35,6 +51,10 @@ const INIT_TIMEOUT_MS = 30_000
 /** After interrupt(), close the turn ourselves if no result frame arrives in time. */
 const INTERRUPT_GRACE_MS = 10_000
 const CLOSE_TIMEOUT_MS = 5_000
+/** close(): how long the CLI gets to exit after its input ends, before it is aborted. */
+const CLOSE_GRACE_MS = 1_500
+/** close(): after the abort, how long before its whole process tree is SIGKILLed. */
+const CLOSE_KILL_MS = 1_000
 /** stderr kept for start-failure messages. */
 const STDERR_TAIL = 4_000
 
@@ -165,6 +185,9 @@ async function startOnce(cfg: SessionConfig, ctx: AdapterContextLike): Promise<A
   const onCtxAbort = () => void session.close()
   ctx.signal.addEventListener("abort", onCtxAbort, { once: true })
 
+  /** The approval mode the session runs at when not in plan mode (autonomy changes land here while planning). */
+  let approval = cfg.approval
+  let planning = !!cfg.plan
   const allowAlways = new Set<string>()
   const denyAlways = new Set<string>()
   const pendingPerms = new Map<string, ReturnType<typeof deferred<string | null>>>()
@@ -199,13 +222,25 @@ async function startOnce(cfg: SessionConfig, ctx: AdapterContextLike): Promise<A
     pendingPerms.set(requestId, d)
     const onAbort = () => d.resolve(null)
     opts.signal.addEventListener("abort", onAbort, { once: true })
+    // leaving plan mode: the plan is the request (approve = carry it out, deny = ask for changes)
+    const isPlan = toolName === PLAN_TOOL
+    const options = isPlan ? PLAN_OPTIONS : DEFAULT_PERMISSION_OPTIONS
+    const rule = isPlan ? undefined : ruleFromSuggestions(opts.suggestions)
     emit(
-      tr.permissionRequested(requestId, toolName, toolInput, opts.toolUseID, DEFAULT_PERMISSION_OPTIONS, opts.title ?? opts.description ?? opts.decisionReason),
+      tr.permissionRequested(
+        requestId,
+        toolName,
+        toolInput,
+        opts.toolUseID,
+        options,
+        isPlan ? planText(toolInput) || undefined : (opts.title ?? opts.description ?? opts.decisionReason),
+        { ...(rule ? { rule } : {}), ...(isPlan ? { plan: true } : {}) },
+      ),
     )
     const optionId = await d.promise
     opts.signal.removeEventListener("abort", onAbort)
     pendingPerms.delete(requestId)
-    const kind: PermissionOptionKind | null = DEFAULT_PERMISSION_OPTIONS.find((o) => o.optionId === optionId)?.kind ?? null
+    const kind: PermissionOptionKind | null = options.find((o) => o.optionId === optionId)?.kind ?? null
     emit([
       {
         type: "permission.resolved",
@@ -213,6 +248,17 @@ async function startOnce(cfg: SessionConfig, ctx: AdapterContextLike): Promise<A
       },
     ])
     settle()
+    if (isPlan && kind === "allow_once") {
+      // approved: back to the mode it runs at (the CLI would otherwise pick its own)
+      planning = false
+      emit(tr.toolStarted(opts.toolUseID))
+      return {
+        behavior: "allow",
+        updatedInput: toolInput,
+        updatedPermissions: [{ type: "setMode", mode: permissionModeFor(approval), destination: "session" }],
+      }
+    }
+    if (isPlan && kind === "reject_once") return { behavior: "deny", message: PLAN_CHANGES_MESSAGE }
     switch (kind) {
       case "allow_once":
         emit(tr.toolStarted(opts.toolUseID))
@@ -256,8 +302,17 @@ async function startOnce(cfg: SessionConfig, ctx: AdapterContextLike): Promise<A
   }
 
   const base = baseOptions(cfg, binary)
+  const overridden = mcpConfigOverrideWarning(cfg)
+  if (overridden) {
+    ctx.log("warn", overridden)
+    ctx.emit({ type: "log", data: { level: "warn", message: overridden } })
+  }
+  /** Where a `/btw` fork branches off (the latest entry with no tool call in flight). */
+  const forkPoint = new ForkPoint()
   /** The CLI's pid (the memory view walks its tree). */
   let cliPid: number | undefined
+  /** The CLI process has exited: its pid is no longer ours to signal. */
+  let cliExited = false
   const q: Query = query({
     prompt: input,
     options: {
@@ -269,6 +324,9 @@ async function startOnce(cfg: SessionConfig, ctx: AdapterContextLike): Promise<A
       spawnClaudeCodeProcess: treeSpawner({
         onSpawn: (pid) => {
           cliPid = pid
+        },
+        onExit: () => {
+          cliExited = true
         },
         stderr: (data) => {
           // the SDK keeps no stderr tail for a custom spawner; keep one for start failures
@@ -286,6 +344,7 @@ async function startOnce(cfg: SessionConfig, ctx: AdapterContextLike): Promise<A
     let code: number | null = 0
     try {
       for await (const m of q) {
+        forkPoint.see(m)
         const events = tr.handle(m)
         if (interruptTimer && !tr.isInterrupting) {
           clearTimeout(interruptTimer)
@@ -331,10 +390,16 @@ async function startOnce(cfg: SessionConfig, ctx: AdapterContextLike): Promise<A
     }
   })()
 
-  const send = (text: string) => {
+  const send = (text: string, images?: PromptInput["images"]) => {
     const uuid = crypto.randomUUID()
+    forkPoint.prompted(text, images)
     emit(tr.userPrompt(uuid, text))
-    input.push({ type: "user", message: { role: "user", content: text }, parent_tool_use_id: null, uuid: uuid as SDKUserMessage["uuid"] & string })
+    input.push({
+      type: "user",
+      message: { role: "user", content: claudeUserContent(text, images) },
+      parent_tool_use_id: null,
+      uuid: uuid as SDKUserMessage["uuid"] & string,
+    })
   }
 
   const ensureOpen = () => {
@@ -343,15 +408,27 @@ async function startOnce(cfg: SessionConfig, ctx: AdapterContextLike): Promise<A
   }
 
   const session: AgentSession = {
+    // `/btw`: a discarded fork of this session answers; the session itself is never touched
+    async sideQuestion(sq) {
+      const sessionId = tr.sessionId ?? cfg.resumeId
+      if (!sessionId || dead || closing) throw new Error("no Claude session to fork yet")
+      return forkAnswer({ base, sessionId, point: forkPoint, q: sq })
+    },
+    // `/fork`: a new session branches off at the last point with no tool call in flight
+    forkSpec() {
+      const sessionId = tr.sessionId ?? cfg.resumeId
+      if (!sessionId || dead || closing) return undefined
+      return { resumeId: sessionId, options: { forkSession: true, ...(forkPoint.at ? { resumeSessionAt: forkPoint.at } : {}) } }
+    },
     async prompt(p) {
       ensureOpen()
-      send(promptText(p))
+      send(promptText(p), p.images)
     },
     // Claude Code drains queued user input at the next opportunity inside a running turn
     // (between tool calls), so steering is the same as sending another message.
     async steer(p) {
       ensureOpen()
-      send(promptText(p))
+      send(promptText(p), p.images)
     },
     async interrupt() {
       if (!tr.busy || dead) return
@@ -375,14 +452,40 @@ async function startOnce(cfg: SessionConfig, ctx: AdapterContextLike): Promise<A
     async answerQuestion(requestId, answers) {
       questions.pending.get(requestId)?.resolve(answers)
     },
+    // `/compact` and `/clear` are Claude Code's own slash commands: sent as a user message, the CLI
+    // runs them (compact_boundary / conversation_reset follow) instead of passing them to the model
+    async compact(instructions) {
+      ensureOpen()
+      if (tr.busy) throw new Error("a turn is running")
+      send(`/compact${instructions?.trim() ? ` ${instructions.trim().replace(/\s+/g, " ")}` : ""}`)
+    },
+    async clear() {
+      ensureOpen()
+      if (tr.busy) throw new Error("a turn is running")
+      send("/clear")
+    },
     async setModel(model) {
       ensureOpen()
       await q.setModel(model)
       emit([{ type: "agent.updated", data: { model } }])
     },
+    async setEffort(effort) {
+      ensureOpen()
+      // flag-settings layer of the running session: the very next request uses it ('max' is session-only)
+      await q.applyFlagSettings({ effortLevel: effort })
+      emit([{ type: "agent.updated", data: { effort: effort ?? "" } }])
+      return "now"
+    },
     async setApproval(mode) {
       ensureOpen()
-      await q.setPermissionMode(permissionModeFor(mode))
+      approval = mode
+      // in plan mode it stays read-only: the new mode applies once the plan is approved
+      if (!planning) await q.setPermissionMode(permissionModeFor(mode))
+    },
+    async setPlanMode(on) {
+      ensureOpen()
+      planning = on
+      await q.setPermissionMode(on ? "plan" : permissionModeFor(approval))
     },
     resumeId() {
       return tr.sessionId ?? cfg.resumeId
@@ -393,6 +496,7 @@ async function startOnce(cfg: SessionConfig, ctx: AdapterContextLike): Promise<A
     async close() {
       if (closing) return loop
       closing = true
+      removePrivateMcpFile(cfg.agentId)
       if (interruptTimer) clearTimeout(interruptTimer)
       for (const d of pendingPerms.values()) d.resolve(null)
       cancelQuestions(questions)
@@ -400,12 +504,31 @@ async function startOnce(cfg: SessionConfig, ctx: AdapterContextLike): Promise<A
       input.close()
       const done = await withTimeout(
         loop.then(() => true),
-        CLOSE_TIMEOUT_MS,
+        CLOSE_GRACE_MS,
       )
       if (!done) {
         abort.abort()
-        q.close()
-        await withTimeout(loop, CLOSE_TIMEOUT_MS)
+        try {
+          q.close()
+        } catch {}
+        // the SDK's own abort path waits out more grace (then SIGTERM, then SIGKILL 5 s later):
+        // a CLI that still hasn't gone ends now, with everything it started
+        if (
+          (await withTimeout(
+            loop.then(() => true),
+            CLOSE_KILL_MS,
+          )) === undefined &&
+          cliPid &&
+          !cliExited
+        )
+          await killProcessTree(cliPid, "SIGKILL").catch(() => {})
+        if (
+          (await withTimeout(
+            loop.then(() => true),
+            CLOSE_KILL_MS,
+          )) === undefined
+        )
+          ctx.log("warn", "claude session still winding down after its process tree was killed; not waiting for it")
       }
     },
   }
@@ -428,6 +551,7 @@ async function startOnce(cfg: SessionConfig, ctx: AdapterContextLike): Promise<A
     if (tail && !msg.includes(tail)) msg += `\n${tail}`
     ctx.log("error", `claude failed to start: ${msg}`)
     closing = true
+    removePrivateMcpFile(cfg.agentId)
     input.close()
     abort.abort()
     try {
@@ -471,7 +595,10 @@ export const claudeAdapter: AgentAdapter = defineAdapter({
     cost: true,
     permissions: true,
     mcp: true,
+    mcpTransports: ["stdio", "http", "sse"],
     models: cachedModels()?.map((m) => m.id) ?? [...FALLBACK_MODELS],
+    efforts: [...EFFORT_LEVELS],
+    images: true,
   }),
   async listModels(detected?: DetectResult) {
     return (await modelDetails(detected)).map((m) => m.id)

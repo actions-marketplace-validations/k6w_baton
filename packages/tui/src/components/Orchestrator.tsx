@@ -21,23 +21,28 @@ import { editInEditor } from "../editor.ts"
 import { expandMentions } from "../file-index.ts"
 import { highlightRuns } from "../fuzzy.ts"
 import { composerConfig, HistoryCursor, historyFor } from "../input-history.ts"
-import { clip, type Line, renderFeed, type Seg, statusLine, width as sw } from "../lines.ts"
+import { clip, FeedRenderer, type Line, type Seg, statusLine, width as sw } from "../lines.ts"
 import { busyTargets, directMessages, lastQueued, pendingSends, type SendView, sentLines } from "../outbox.ts"
 import { PasteStore } from "../paste.ts"
+import { BlockTxt } from "../ui/BlockTxt.tsx"
 import { Frame, innerSize } from "../ui/Frame.tsx"
 import { watermark } from "../ui/logo.ts"
 import { keyChar, MessageInput, setMessage } from "../ui/MessageInput.tsx"
 import { segs, toStyled } from "../ui/styled.ts"
 import { Txt } from "../ui/Txt.tsx"
 import { type VimState, vimGlyph, vimKey } from "../vim.ts"
+import { foldWaits, hasLiveWait, liveWaitLast } from "../waits.ts"
 import { emptyPaneLines, tipAt } from "./Learn.tsx"
 
 /** What the draft's first characters make it (the prompt glyph and colour follow). */
 export type InputMode = "message" | "shell" | "note" | "interrupt"
 
+/** `$ command`: dollar + space (or a bare `$`) at the start runs a shell command, never goes to an agent. */
+export const isShellPass = (text: string): boolean => /^\$(\s|$)/.test(text.trimStart())
+
 export function inputMode(text: string): InputMode {
   const t = text.trimStart()
-  if (t.startsWith("!!")) return "shell"
+  if (t.startsWith("!!") || isShellPass(t)) return "shell"
   if (t.startsWith("!")) return "interrupt"
   if (t.startsWith("#")) return "note"
   return "message"
@@ -212,7 +217,9 @@ export function Orchestrator(props: OrchestratorProps) {
   const thread = createMemo(() => {
     threadKey()
     const id = ui.run.orchestratorId
-    const items: FeedItem[] = id ? [...collapseEchoes(ui.run.feed(id).items), ...directMessages(ui.run)] : [...directMessages(ui.run)]
+    const items: FeedItem[] = id
+      ? [...foldWaits(collapseEchoes(ui.run.feed(id).items), ui.prefs.verbose === true, ui.run.agents.get(id)?.status === "busy"), ...directMessages(ui.run)]
+      : [...directMessages(ui.run)]
     items.push(...ui.shellRuns())
     for (const m of ui.run.bus.slice(-300)) {
       if (m.kind === "heartbeat" || m.kind === "progress") continue
@@ -220,7 +227,7 @@ export function Orchestrator(props: OrchestratorProps) {
       items.push({ kind: "bus", id: `b_${m.messageId}`, from: m.from, to: m.to, body: m.body, direction: "in", ts: m.ts })
     }
     items.sort((a, b) => a.ts - b.ts)
-    return items
+    return liveWaitLast(items)
   })
 
   /**
@@ -264,6 +271,8 @@ export function Orchestrator(props: OrchestratorProps) {
     return true
   }
 
+  // per-item line cache: a streamed chunk re-renders only the item it changed
+  const feedRenderer = new FeedRenderer()
   const body = createMemo(() => {
     const t = ui.theme()
     const { width } = inner()
@@ -280,9 +289,16 @@ export function Orchestrator(props: OrchestratorProps) {
       maxOutputLines: 2,
       who: whoFn(ui),
       me: ui.me,
+      rawWaits: ui.prefs.verbose === true,
+      // the live wait row counts seconds; nothing else in the feed needs the clock
+      now: hasLiveWait(thread()) ? ui.now() : undefined,
     }
     // delivered messages are part of the thread; pending ones sit below it until the agent has them
-    lines.push(...renderFeed(thread().slice(-400), ctx))
+    // bus lines and DMs show agent names: a rename or spawn must re-render them
+    let who = ""
+    for (const a of ui.run.agents.values()) who += `${a.agentId}=${a.name}:${agentLook(ui, a).color},`
+    const ctxKey = `${t.name}|${t.background}|${width}|${look}|${ctx.showThoughts}|${ctx.markdown}|${ui.prefs.syntax}|${ui.me ?? ""}|${who}`
+    for (const l of feedRenderer.render(thread().slice(-400), ctx, ctxKey).lines) lines.push(l)
     const mine = sent()
     const last = lastQueued(mine)
     for (const v of mine) lines.push(...sentLines(v, width, t, { last: v === last, me: ui.me }))
@@ -644,17 +660,17 @@ export function Orchestrator(props: OrchestratorProps) {
     if (vimOn()) setVim({ mode: "insert" })
     if (vimCommand(raw)) return
     let text = plain ? expanded : (noteCommand(expanded) ?? expanded)
-    if (plain || (!text.startsWith("/") && !text.startsWith("!"))) {
+    if (plain || (!text.startsWith("/") && !text.startsWith("!") && !isShellPass(text))) {
       const files = fileMentions(text, ui.run).filter((f) => existsSync(join(root(), f)))
       if (files.length) {
         if (cfg().mentionsExpand) text = expandMentions(text, root(), files)
         text = quoteLeadingFiles(text, files)
       }
     }
-    if (delivery && ui.client && (plain || (text[0] !== "/" && text[0] !== "!"))) {
+    if (delivery && ui.client && (plain || (text[0] !== "/" && text[0] !== "!" && !isShellPass(text)))) {
       void ui.client.submit(text, delivery, { plain }).then(
         (r) => {
-          if (r.output) ui.toast(r.output)
+          if (r.output) ui.report(text.trim(), r.output)
         },
         (e: unknown) => ui.toast(e instanceof Error ? e.message : String(e), "error"),
       )
@@ -761,8 +777,8 @@ export function Orchestrator(props: OrchestratorProps) {
     if (ui.replay) return "replay — read only · space play/pause · esc back"
     if (vimOn() && vim().mode === "normal") return "normal mode · i insert · esc esc clear"
     return orch()
-      ? "message the orchestrator · @agent @file · /command · !! shell · # note · shift+enter newline · alt+enter steer"
-      : "what should we build? · @agent · /spawn codex 3 · !! shell · # note"
+      ? "message the orchestrator · @agent @file · /command · $ shell · # note · shift+enter newline · alt+enter steer"
+      : "what should we build? · @agent · /spawn codex 3 · $ shell · # note"
   }
 
   const deliveryHint = () => {
@@ -904,6 +920,16 @@ export function Orchestrator(props: OrchestratorProps) {
           // what this conversation is about (run.title)
           ...(runTitle() && props.width > 40 ? [{ text: `  ${clip(runTitle(), Math.max(10, props.width - 44))}`, fg: ui.theme().textMuted }] : []),
           ...(props.selected ? [{ text: "  selected · z zoom · esc to type", fg: ui.theme().textMuted }] : []),
+          // vim mode: which mode the message box is in
+          ...(vimOn() && !props.slim
+            ? [
+                {
+                  text: `  ${vim().mode === "normal" ? "NORMAL" : "INSERT"}`,
+                  fg: vim().mode === "normal" ? ui.theme().accent : ui.theme().textMuted,
+                  bold: vim().mode === "normal",
+                },
+              ]
+            : []),
         ]}
         right={headerRight()}
         onMouseDown={props.onPaneClick}
@@ -919,7 +945,7 @@ export function Orchestrator(props: OrchestratorProps) {
           stickyStart="bottom"
           scrollY
         >
-          <Txt value={toStyled(body(), inner().width - 1)} />
+          <BlockTxt lines={body()} width={inner().width - 1} />
         </scrollbox>
         <Show when={status().length > 0}>
           <Txt height={status().length} wrapMode="none" value={toStyled(status(), inner().width)} />

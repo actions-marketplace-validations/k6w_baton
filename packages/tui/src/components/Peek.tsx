@@ -3,7 +3,7 @@
  * Pending approval → a/A/d/D answer it; otherwise type a reply (sent to that agent, injected
  * into its current turn when the agent supports steering).
  */
-import { collapseEchoes, displayStatus } from "@batonsh/kernel"
+import { alwaysAllowRule, collapseEchoes, displayStatus, formatRule } from "@batonsh/kernel"
 import type { KeyEvent, TextareaRenderable } from "@opentui/core"
 import { useKeyboard, useTerminalDimensions } from "@opentui/solid"
 import { createMemo, createSignal, Show } from "solid-js"
@@ -17,7 +17,8 @@ import { PasteStore } from "../paste.ts"
 import { MessageInput, setMessage } from "../ui/MessageInput.tsx"
 import { segs, toStyled } from "../ui/styled.ts"
 import { Txt } from "../ui/Txt.tsx"
-import { Modal } from "./Overlays.tsx"
+import { foldWaits, hasLiveWait } from "../waits.ts"
+import { alwaysRuleLines, Modal } from "./Overlays.tsx"
 
 export function PeekOverlay(props: { agentId: string; onClose: () => void; onZoom: () => void; onDiff: () => void }) {
   const ui = useUi()
@@ -68,6 +69,21 @@ export function PeekOverlay(props: { agentId: string; onClose: () => void; onZoo
     }
   }
 
+  /** A on a rule broader than the request: asked once (this request id); the next A saves it. */
+  const [confirming, setConfirming] = createSignal<string>()
+  const always = () => {
+    const p = approval()
+    if (!p) return
+    const { rule, broader } = alwaysAllowRule(p)
+    if (rule && broader && confirming() !== p.requestId) {
+      setConfirming(p.requestId)
+      ui.toast(`A again to save "${formatRule(rule).replace(/\s+/g, " ")}" — it allows more than this request`, "warn")
+      return
+    }
+    setConfirming(undefined)
+    void answer("allow_always")
+  }
+
   useKeyboard((k) => {
     const ks = keyString(k)
     if (k.name === "escape") {
@@ -77,7 +93,7 @@ export function PeekOverlay(props: { agentId: string; onClose: () => void; onZoo
     }
     if (replying()) return
     if (ks === "a" || ks === "y") void answer("allow_once")
-    else if (ks === "shift+a") void answer("allow_always")
+    else if (ks === "shift+a") always()
     else if (ks === "d" || ks === "n") void answer("reject_once")
     else if (ks === "shift+d") void answer("reject_always")
     // open on the next tick so the "r" itself doesn't land in the freshly focused input
@@ -94,7 +110,8 @@ export function PeekOverlay(props: { agentId: string; onClose: () => void; onZoo
     const look = agentLook(ui, a)
     const width = W() - 4
     const height = feedH()
-    const feed = renderFeed(collapseEchoes(ui.run.feed(props.agentId).items.slice(-100)).slice(-80), {
+    const folded = foldWaits(collapseEchoes(ui.run.feed(props.agentId).items.slice(-200)), ui.prefs.verbose === true, a.status === "busy")
+    const feed = renderFeed(folded.slice(-80), {
       theme: ui.theme(),
       width,
       look: look.look,
@@ -104,6 +121,8 @@ export function PeekOverlay(props: { agentId: string; onClose: () => void; onZoo
       maxOutputLines: 6,
       who: whoFn(ui),
       me: ui.me,
+      rawWaits: ui.prefs.verbose === true,
+      now: hasLiveWait(folded) ? ui.now() : undefined,
     })
     // what I said that it hasn't read yet sits under its feed, marked, until it has
     const mine = pendingSends(ui.run).filter((v) => v.input.agentId === props.agentId)
@@ -139,6 +158,7 @@ export function PeekOverlay(props: { agentId: string; onClose: () => void; onZoo
           { text: "   a allow · A always · d deny · D never", fg: t.textMuted },
         ],
       })
+    if (p) for (const l of alwaysRuleLines(p, confirming() === p.requestId ? "A" : undefined, t, "A")) out.push({ segs: l })
     return out
   })
 

@@ -8,6 +8,7 @@ import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/
 import { matchGlob } from "./collab.ts"
 import { type Daemon, startDaemon } from "./daemon.ts"
 import { git } from "./git.ts"
+import { heldReasons } from "./stop-guard.ts"
 import { takeOver } from "./takeover.ts"
 
 // real git work: slow machines / busy CI need more than the 5s default
@@ -215,15 +216,56 @@ describe("collaboration", () => {
     await client.kill(w.agentId)
   })
 
-  test("killing an agent removes clean worktrees and keeps unmerged ones", async () => {
+  test("killing an agent removes its worktree folder; unmerged work is saved on its branch first", async () => {
     const w3 = await client.spawn({ adapter: "mock", name: "w3", options: { speed: 0 } })
-    const p3 = d.runtime.state.workspaces.get(w3.agentId)!.path
+    const ws3 = d.runtime.state.workspaces.get(w3.agentId)!
     await client.kill(w3.agentId)
-    expect(existsSync(p3)).toBe(false)
+    // the reply doesn't wait for git: the worktree goes right after
+    await d.runtime.agents.get(w3.agentId)?.cleanedUp
+    expect(existsSync(ws3.path)).toBe(false)
+    expect((await git(root, ["branch", "--list", ws3.branch!])).stdout.trim()).toBe("") // nothing of its own: branch gone too
     const w2 = d.runtime.findAgent("w2")!
-    const p2 = d.runtime.state.workspaces.get(w2.info.agentId)!.path
+    const ws2 = d.runtime.state.workspaces.get(w2.info.agentId)!
     await client.kill(w2.info.agentId)
-    expect(existsSync(p2)).toBe(true) // unmerged (conflicted) work is never thrown away
+    await w2.cleanedUp
+    // unmerged (conflicted) work is never thrown away: it is on the branch, the folder is gone
+    expect(existsSync(ws2.path)).toBe(false)
+    expect((await git(root, ["log", "-1", "--format=%s", ws2.branch!])).stdout.trim()).toBe("baton wip: w2")
+  })
+})
+
+describe("shutdown saves", () => {
+  test("saving an agent's work when it goes holds the daemon's hard stop", async () => {
+    const w = await client.spawn({ adapter: "mock", name: "w5", options: { speed: 0 } })
+    const ws = d.runtime.collab.workspaces
+    const orig = ws.remove.bind(ws)
+    let held: string[] = []
+    ws.remove = async (id: string) => {
+      held = heldReasons(d.runtime)
+      return orig(id)
+    }
+    try {
+      await client.kill(w.agentId)
+      await d.runtime.agents.get(w.agentId)?.cleanedUp
+    } finally {
+      ws.remove = orig
+    }
+    expect(held).toContain("saving w5's work")
+    expect(heldReasons(d.runtime)).toEqual([])
+  })
+})
+
+describe("storage.clean (/clean)", () => {
+  test("reports what Baton keeps on disk and what would go; a dry run removes nothing", async () => {
+    const wsBefore = [...d.runtime.state.workspaces.values()].map((w) => w.path).filter((p) => existsSync(p))
+    const r = await client.call("storage.clean", { dryRun: true })
+    expect(r.summary).toMatch(/Baton uses \d/)
+    expect(Array.isArray(r.lines)).toBe(true)
+    // live agents' worktrees are never touched
+    for (const p of wsBefore) expect(existsSync(p)).toBe(true)
+    const real = await client.call("storage.clean", {})
+    expect(real.summary).toMatch(/Baton uses \d/)
+    for (const p of wsBefore) expect(existsSync(p)).toBe(true)
   })
 })
 

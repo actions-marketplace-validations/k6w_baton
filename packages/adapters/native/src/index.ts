@@ -32,6 +32,7 @@
  */
 
 import { createMCPClient, type MCPClient } from "@ai-sdk/mcp"
+import { Experimental_StdioMCPTransport as StdioMCPTransport } from "@ai-sdk/mcp/mcp-stdio"
 import { loadSkills, type Skill } from "@batonsh/kernel"
 import {
   type AdapterCapabilities,
@@ -68,6 +69,7 @@ import { AUTH_HINT, CLAUDE_SUBSCRIPTION_NOTE, credentialToProvider, type Detecte
 import { needsApproval } from "./policy.ts"
 import { contextLimitFor, costUsd, type Price, priceFor, supportsVision } from "./pricing.ts"
 import { systemPrompt } from "./prompt.ts"
+import { nativeUserMessage } from "./prompt-images.ts"
 import { NO_PROVIDER_MESSAGE, type ResolvedModel, resolveModel } from "./providers.ts"
 import { DEFAULT_RETRY, isQuotaError, quotaMessage, type RetryPolicy, retryDelay, sleep, statusOf } from "./retry.ts"
 import { resolveSandbox, type Sandbox, type SandboxSettings, sandboxSettings } from "./sandbox.ts"
@@ -141,7 +143,10 @@ export const nativeAdapter: AgentAdapter = {
       cost: true,
       permissions: true,
       mcp: true,
+      mcpTransports: ["stdio", "http", "sse"],
       models,
+      // a model without vision gets the images' paths instead (prompt-images.ts)
+      images: true,
     }
   },
   async start(cfg: SessionConfig, ctx: AdapterContext): Promise<AgentSession> {
@@ -380,7 +385,17 @@ class NativeSession implements AgentSession {
         try {
           client = await withTimeout(
             createMCPClient({
-              transport: { type: "http", url: srv.url, headers: srv.headers, redirect: "follow" },
+              // stdio: the SDK's safe defaults (HOME, USER, …) + PATH + the server's own env — not the agent's provider keys
+              transport:
+                srv.type === "stdio"
+                  ? new StdioMCPTransport({
+                      command: srv.command,
+                      args: srv.args ?? [],
+                      env: { ...(this.env.PATH ? { PATH: this.env.PATH } : {}), ...srv.env },
+                      cwd: this.ws.root,
+                      stderr: "ignore",
+                    })
+                  : { type: srv.type ?? "http", url: srv.url, headers: srv.headers, redirect: "follow" },
               onUncaughtError: (e) => this.ctx.log("warn", `mcp ${srv.name}: ${errMsg(e)}`),
             }),
             15_000,
@@ -512,6 +527,61 @@ class NativeSession implements AgentSession {
     this.emit({ type: "agent.updated", data: { model: this.resolved.modelId, provider: this.resolved.providerId } })
   }
 
+  /**
+   * `/compact`: summarise everything but the most recent messages now (the same compaction that
+   * runs on its own near the limit), with optional focus instructions for the summary. Prompts
+   * that arrive meanwhile wait for it, as they would for a turn.
+   */
+  async compact(instructions?: string): Promise<void> {
+    if (this.closed) throw new Error("baton agent session is closed")
+    if (this.running) throw new Error("a turn is running")
+    const split = splitForCompaction(this.messages, Math.min(this.compactKeep, 2))
+    if (!split) throw new Error("nothing to compact yet (the conversation is short)")
+    this.running = true
+    const abort = new AbortController()
+    this.turnAbort = abort
+    const before = this.estimatePromptTokens()
+    try {
+      const excerpt = renderForSummary(split.middle, Math.max(20_000, Math.floor(this.contextTokens * 2)))
+      const focus = instructions?.trim() ? `\n\nThe user asked the summary to focus on: ${instructions.trim()}` : ""
+      const summary = await this.complete(`${COMPACTION_PROMPT}${focus}`, `Conversation excerpt to summarise:\n\n${excerpt}`, abort.signal)
+      if (!summary.trim()) throw new Error("the model returned an empty summary")
+      this.messages = [...split.head, summaryMessage(summary), ...split.tail]
+      this.usageMark = undefined
+      this.compactFailedAt = 0
+      this.contextNow = this.estimatePromptTokens()
+      this.emitUsage()
+      this.persist()
+      this.ctx.log("info", `context compacted on request — ${split.middle.length} messages summarised (~${before} → ~${this.contextNow} tokens)`)
+    } finally {
+      this.running = false
+      this.turnAbort = undefined
+      const next = this.closed ? undefined : this.queue.shift()
+      if (next) void this.runTurn(next)
+    }
+  }
+
+  /**
+   * `/clear`: an empty conversation under a new session id (a later resume starts fresh, not from
+   * the old transcript, which stays on disk); model, tools, MCP servers and system prompt stay.
+   */
+  async clear(): Promise<void> {
+    if (this.closed) throw new Error("baton agent session is closed")
+    if (this.running) throw new Error("a turn is running")
+    this.persist()
+    this.messages = []
+    this.plan = []
+    this.usageMark = undefined
+    this.compactFailedAt = 0
+    this.contextNow = 0
+    this.sessionId = newId("baton")
+    this.createdAt = new Date().toISOString()
+    this.forkedFrom = undefined
+    this.emit({ type: "agent.session", data: { sessionId: this.sessionId } })
+    this.emit({ type: "plan.updated", data: { entries: [] } })
+    this.emit({ type: "usage.updated", data: { ...this.usage, contextTokens: 0, contextLimit: this.contextTokens, source: "reported", mode: "cumulative" } })
+  }
+
   async setApproval(mode: ApprovalMode): Promise<void> {
     if (this.closed) throw new Error("baton agent session is closed")
     this.cfg = { ...this.cfg, approval: mode }
@@ -567,7 +637,7 @@ class NativeSession implements AgentSession {
     this.currentTurnId = turnId
     this.emit({ type: "agent.status", data: { status: "busy" } })
     this.emit({ type: "turn.started", data: { turnId, prompt: input.text } })
-    this.messages.push(userMessage(input))
+    this.messages.push(userMessage(input, this.vision))
     let stopReason = "end_turn"
     try {
       let step = 0
@@ -614,7 +684,7 @@ class NativeSession implements AgentSession {
   private injectSteers() {
     while (this.steered.length) {
       const s = this.steered.shift() as PromptInput
-      this.messages.push(userMessage(s))
+      this.messages.push(userMessage(s, this.vision))
     }
   }
 
@@ -636,7 +706,7 @@ class NativeSession implements AgentSession {
   private async manageContext(signal: AbortSignal) {
     const est = this.estimatePromptTokens()
     const limit = this.contextTokens
-    if (est > limit * this.compactThreshold && (!this.compactFailedAt || est > this.compactFailedAt * 1.1)) await this.compact(est, signal)
+    if (est > limit * this.compactThreshold && (!this.compactFailedAt || est > this.compactFailedAt * 1.1)) await this.summarise(est, signal)
     // hard guard (≈ 4 chars/token), also the fallback when summarising is impossible
     this.trim(limit * 4, "context trimmed")
   }
@@ -652,7 +722,7 @@ class NativeSession implements AgentSession {
   }
 
   /** Replace the middle of the conversation with a model-written summary. */
-  private async compact(estimate: number, signal: AbortSignal) {
+  private async summarise(estimate: number, signal: AbortSignal) {
     const limit = this.contextTokens
     const fallbackBudget = Math.floor(limit * this.compactThreshold * 0.8 * 4)
     const split = splitForCompaction(this.messages, this.compactKeep)
@@ -1102,9 +1172,8 @@ class StepFailed extends Error {
   }
 }
 
-function userMessage(input: PromptInput): ModelMessage {
-  const from = input.from && input.from !== "user" ? `[message from ${input.from}]\n` : ""
-  return { role: "user", content: from + input.text }
+function userMessage(input: PromptInput, vision = false): ModelMessage {
+  return nativeUserMessage(input, vision)
 }
 
 function toolResult(c: { toolCallId: string; toolName: string }, text: string, isError: boolean): ToolResultPart {

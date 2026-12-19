@@ -2986,6 +2986,8 @@ export function webClient(mdToHtml, lib) {
   // ── composer ──
   const COMMANDS = [
     ["/spawn", "start agents — /spawn codex 2"],
+    ["/new", "end this chat and start an empty one"],
+    ["/effort", "reasoning effort — /effort claude-1 high"],
     ["/kill", "stop an agent"],
     ["/interrupt", "interrupt an agent (or all)"],
     ["/merge", "merge an agent's work"],
@@ -3006,6 +3008,7 @@ export function webClient(mdToHtml, lib) {
     ["/pr", "open a pull request from what was merged"],
     ["/notes", "team notes"],
     ["/agents", "list agents"],
+    ["/btw", "ask an agent's context on the side (it never sees it)"],
   ]
   const text = $("text")
   function grow() {
@@ -3013,7 +3016,7 @@ export function webClient(mdToHtml, lib) {
     text.style.height = `${Math.min(text.scrollHeight, 220)}px`
   }
   /** Commands whose first argument is an agent: complete its name after the space. */
-  const AGENT_ARG = { "/kill": 1, "/interrupt": 1, "/merge": 1, "/review": 1, "/diff": 1, "/sync": 1, "/model": 1, "/rename": 1, "/label": 1 }
+  const AGENT_ARG = { "/kill": 1, "/interrupt": 1, "/merge": 1, "/review": 1, "/diff": 1, "/sync": 1, "/model": 1, "/rename": 1, "/label": 1, "/btw": 1 }
   /** Candidates ranked by fuzzy match against q: [{ c, hits }], best first, ties in input order. */
   function rank(list, q, key) {
     return list

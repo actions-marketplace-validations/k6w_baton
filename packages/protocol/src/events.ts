@@ -118,6 +118,20 @@ export const Usage = z.object({
 })
 export type Usage = z.infer<typeof Usage>
 
+/** One rate-limit / quota window a vendor reports (e.g. Codex's 5 h window, Claude's weekly limit). */
+export const QuotaWindow = z.object({
+  /** Stable key within the vendor ("five_hour", "primary", …): later updates merge by it. */
+  id: z.string(),
+  /** Short human name ("5 h window", "weekly"). */
+  label: z.string().optional(),
+  /** Share of the window used, 0..100. */
+  usedPct: z.number().min(0).max(100),
+  windowMins: z.number().positive().optional(),
+  /** When the window resets (epoch ms). */
+  resetsAt: z.number().optional(),
+})
+export type QuotaWindow = z.infer<typeof QuotaWindow>
+
 export const TaskState = z.enum(["submitted", "working", "input_required", "auth_required", "completed", "failed", "canceled", "rejected"])
 export type TaskState = z.infer<typeof TaskState>
 
@@ -133,6 +147,8 @@ export const AgentInfo = z.object({
   adapter: z.string(),
   role: z.string().optional(),
   model: z.string().optional(),
+  /** Reasoning effort the agent runs at, when one was set (low … max). */
+  effort: z.string().optional(),
   provider: z.string().optional(),
   cwd: z.string(),
   version: z.string().optional(),
@@ -146,6 +162,10 @@ export const AgentInfo = z.object({
   access: z.enum(["read-only", "write"]).optional(),
   /** A command Baton runs before the agent's result counts as done. */
   acceptance: z.string().optional(),
+  /** plan: read-only until the user approves its plan (/plan <agent> on|off). */
+  mode: z.enum(["normal", "plan"]).optional(),
+  /** In plan mode: the approval it goes back to once its plan is approved. */
+  planApproval: z.string().optional(),
 })
 export type AgentInfo = z.infer<typeof AgentInfo>
 
@@ -234,6 +254,16 @@ export const EventSchemas = {
   }),
 
   "usage.updated": Usage,
+  /**
+   * The vendor account's rate limits / quota, as the agent reports them (sparse: windows merge by
+   * id). `limited`: requests are refused until a window resets.
+   */
+  "quota.updated": z.object({
+    vendor: z.string(),
+    windows: z.array(QuotaWindow),
+    status: z.enum(["ok", "warning", "limited"]).optional(),
+    plan: z.string().optional(),
+  }),
 
   // permissions
   "permission.requested": z.object({
@@ -247,6 +277,10 @@ export const EventSchemas = {
     /** Where the command runs. */
     cwd: z.string().optional(),
     options: z.array(PermissionOption),
+    /** The rule "always allow" would save (the agent's own suggestion, e.g. Claude's `Bash(npm test:*)`). */
+    rule: z.object({ kinds: z.array(z.string()).optional(), match: z.string().optional() }).optional(),
+    /** It asks to leave plan mode: `detail` is the plan (approve = carry it out). */
+    plan: z.boolean().optional(),
   }),
   "permission.resolved": z.object({
     requestId: z.string(),
@@ -268,7 +302,7 @@ export const EventSchemas = {
   "question.answered": z.object({
     requestId: z.string(),
     /** question text → chosen label(s) joined with ", ", or the user's own text. Empty when not answered. */
-    answers: z.record(z.string(), z.string()).default({}),
+    answers: z.record(z.string(), z.string()).prefault({}),
     by: z.enum(["user", "cancelled", "timeout"]),
     who: z.string().optional(),
   }),
@@ -296,7 +330,7 @@ export const EventSchemas = {
     taskId: z.string(),
     title: z.string(),
     description: z.string().optional(),
-    deps: z.array(z.string()).default([]),
+    deps: z.array(z.string()).prefault([]),
     files: z.array(z.string()).optional(),
     acceptance: z.string().optional(),
     owner: z.string().optional(),
@@ -406,7 +440,7 @@ export const EventSchemas = {
   }),
   "workspace.removed": z.object({ kept: z.boolean(), reason: z.string().optional() }),
   /** The user rejected one hunk of the agent's diff (reverted in its worktree). `lines`: the hunk's "+…" / "-…" lines. */
-  "workspace.reverted": z.object({ file: z.string(), lines: z.array(z.string()).default([]) }),
+  "workspace.reverted": z.object({ file: z.string(), lines: z.array(z.string()).prefault([]) }),
 
   // file leases
   "lease.claimed": z.object({ leaseId: z.string(), globs: z.array(z.string()), exclusive: z.boolean(), expiresAt: z.number() }),
@@ -498,6 +532,10 @@ export const EventSchemas = {
 
   // orchestrator / misc
   "orch.mode": z.object({ mode: z.string() }),
+  /** The model the lead will start with (chosen before it exists); empty once the lead has started. */
+  "orch.model": z.object({ model: z.string().optional() }),
+  /** The reasoning effort the lead will start with (chosen before it exists); empty once the lead has started. */
+  "orch.effort": z.object({ effort: z.string().optional() }),
   /** Run-wide autonomy level (applies to every agent, including ones already running). */
   "run.autonomy": z.object({ mode: z.enum(["normal", "ask", "auto", "yolo"]) }),
   /**
@@ -515,7 +553,14 @@ export const EventSchemas = {
    * `queue`: held by the daemon until the turn ends (cancellable / editable until then).
    * Clients show it as pending until `input.delivered`, then as a plain user message at that point.
    */
-  "input.pending": z.object({ inputId: z.string(), text: z.string(), mode: z.enum(["steer", "queue"]), author: z.string().optional() }),
+  "input.pending": z.object({
+    inputId: z.string(),
+    text: z.string(),
+    mode: z.enum(["steer", "queue"]),
+    author: z.string().optional(),
+    /** Attached images: name, stored path, type and size (never the bytes). */
+    images: z.array(z.object({ path: z.string(), name: z.string(), mediaType: z.string(), size: z.number() })).optional(),
+  }),
   /** A pending input was edited, or switched between steer and queue. */
   "input.updated": z.object({ inputId: z.string(), text: z.string().optional(), mode: z.enum(["steer", "queue"]).optional() }),
   /**
@@ -526,6 +571,34 @@ export const EventSchemas = {
   /** Withdrawn before delivery (by the user, or the agent went away). */
   "input.cancelled": z.object({ inputId: z.string(), reason: z.string().optional() }),
   "orch.note": z.object({ text: z.string(), level: z.enum(["info", "warn", "error"]).default("info") }),
+  /**
+   * `/btw` side questions: shown to the user only, never part of the target agent's feed or
+   * session. Emitted without an envelope agentId (`data.agentId` names the target), so nothing
+   * that follows an agent's events (feed, checkpoints, delivery) ever sees them. `btw.delta` is live-only.
+   */
+  "btw.asked": z.object({
+    btwId: z.string(),
+    threadId: z.string(),
+    agentId: z.string(),
+    agent: z.string(),
+    question: z.string(),
+    /** fork = the agent's own context (a discarded fork); digest = a summary Baton built of it. */
+    path: z.enum(["fork", "digest"]),
+    author: z.string().optional(),
+  }),
+  "btw.delta": z.object({ btwId: z.string(), threadId: z.string(), text: z.string() }),
+  "btw.answered": z.object({
+    btwId: z.string(),
+    threadId: z.string(),
+    agentId: z.string(),
+    text: z.string(),
+    error: z.string().optional(),
+    costUsd: z.number().nonnegative().optional(),
+    ms: z.number().nonnegative().optional(),
+    /** Fell back to the digest (the fork failed). */
+    path: z.enum(["fork", "digest"]).optional(),
+  }),
+  "btw.closed": z.object({ threadId: z.string() }),
   /** A resumed agent's earlier conversation (feed items from the run it came from), shown above its new work. */
   "agent.history": z.object({ fromRun: z.string(), items: z.array(z.record(z.string(), z.unknown())) }),
   error: z.object({ message: z.string(), detail: z.string().optional(), fatal: z.boolean().optional() }),

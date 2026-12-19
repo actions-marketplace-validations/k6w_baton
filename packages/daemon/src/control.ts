@@ -8,6 +8,7 @@ import net from "node:net"
 import { digest, digestText, redactSecrets } from "@batonsh/kernel"
 import {
   BATON_VERSION,
+  type BatonEvent,
   CONTROL_PROTOCOL_VERSION,
   ControlErrorCode,
   type ControlErrorKind,
@@ -24,11 +25,15 @@ import {
   REQUIRED_PARAMS,
 } from "@batonsh/protocol"
 import { ensureA2A, stopA2A } from "./a2a-server.ts"
+import { askBtw, closeBtw } from "./btw.ts"
+import { coalesceDeltas, eventLine } from "./event-batch.ts"
+import { forkAgent, reviveAgent } from "./fork-cmd.ts"
 import { exportRun, listRunSummaries, resumeRun, setRunMeta } from "./history.ts"
 import { handleInput } from "./input.ts"
 import { ignoreProjectWarning, moveSession, projectWarning } from "./move.ts"
 import { formatPoll, pollTeam } from "./poll.ts"
 import { agentPreview, autonomyPreview, forkPreview, mergePreview } from "./preview.ts"
+import { listProcesses } from "./processes.ts"
 import { listRecipes } from "./recipes.ts"
 import { ensureRemote, qrLines, remoteDevices, remotePairing, remoteShare, renameDevice, revokeRemote, stopRemote } from "./remote.ts"
 import { sleepNow } from "./resources.ts"
@@ -75,6 +80,9 @@ interface Conn {
   socket: ConnSocket
   /** Retry timer for a short write (see flush). */
   retry?: ReturnType<typeof setTimeout>
+  /** Live events for this client's subscriptions, sent together each EVENT_TICK_MS (see sendOutbox). */
+  outbox: { sub: string; event: BatonEvent }[]
+  tick?: ReturnType<typeof setTimeout>
   closed?: boolean
   id: string
   /** From hello: who is behind this connection. */
@@ -89,6 +97,8 @@ export interface ControlLimits {
   replayPage?: number
   /** Windows: bytes node:net may hold before writes wait for drain. */
   socketHighBytes?: number
+  /** How long live events wait to be sent together (ms). */
+  eventTickMs?: number
   /** Tests: wrap each connection's socket (e.g. to simulate a client that reads slowly). */
   wrapSocket?: (s: ConnSocket) => ConnSocket
 }
@@ -103,6 +113,12 @@ export interface ControlServer {
 /** Clients (by their `hello` name) whose `!!` runs a shell: the TUI and the CLI, nothing else. */
 const SHELL_CLIENTS = new Set(["tui", "cli"])
 
+/**
+ * Clients (by their `hello` name) that are a person's open session: the terminal UI, and the
+ * process behind `baton web`, an editor through `baton acp`. A daemon started for a session stops when the last one is gone.
+ */
+export const INTERACTIVE_CLIENTS = new Set(["tui", "web-host", "acp"])
+
 type Handler<M extends ControlMethod> = (params: ControlParams<M>, conn: Conn) => Promise<ControlResult<M>> | ControlResult<M>
 
 export function startControlServer(
@@ -111,7 +127,10 @@ export function startControlServer(
   hooks: {
     /** `update`: shutting down for a new Baton (see update-restart.ts). */
     onShutdown: (update?: { version: string; drainMs?: number; interrupt?: boolean }) => void
-    onClientsChanged?: (n: number) => void
+    /** `interactive`: how many of those are a person's session (the TUI, `baton web`). */
+    onClientsChanged?: (n: number, interactive: number) => void
+    /** `daemon.detach`: the user wants the team to keep working after they leave. */
+    onDetach?: () => void
     reloadConfig?: () => { errors: string[] }
   },
   limits: ControlLimits = {},
@@ -119,6 +138,11 @@ export function startControlServer(
   // a stale socket file (POSIX); Windows named pipes vanish with their server
   if (process.platform !== "win32" && existsSync(socketPath)) unlinkSync(socketPath)
   const conns = new Set<Conn>()
+  const interactiveCount = () => {
+    let n = 0
+    for (const c of conns) if (INTERACTIVE_CLIENTS.has(c.client ?? "")) n++
+    return n
+  }
 
   const helloResult = () => ({
     daemonVersion: DAEMON_VERSION,
@@ -131,6 +155,8 @@ export function startControlServer(
     hello: (p, conn) => {
       conn.user = p.user?.trim() || undefined
       conn.client = p.client
+      // who this is decides whether it counts as a person's session
+      if (INTERACTIVE_CLIENTS.has(p.client)) hooks.onClientsChanged?.(conns.size, interactiveCount())
       // humans (tui, web, cli) are viewers; agents' and scripts' connections aren't shown
       if (conn.user && p.client !== "mcp") rt.joinViewer(conn.id, conn.user, p.client)
       return helloResult()
@@ -177,6 +203,20 @@ export function startControlServer(
       return { ok: true }
     },
     "agent.sleep": (p) => sleepNow(rt, p.agentId),
+    "agent.fork": async (p) => {
+      const f = await forkAgent(rt, { source: p.source, task: p.task, name: p.name })
+      return { agentId: f.info.agentId, name: f.info.name, from: f.from, mode: "native" as const }
+    },
+    "agent.revive": async (p) => {
+      const r = await reviveAgent(rt, p.agent)
+      return { agentId: r.info.agentId, name: r.info.name, state: r.state }
+    },
+    "processes.list": (p) => listProcesses(rt, p ?? {}),
+    "btw.ask": (p, conn) => {
+      const { done: _done, ...r } = askBtw(rt, { question: p.question, target: p.target, threadId: p.threadId, ...(conn.user ? { who: conn.user } : {}) })
+      return r
+    },
+    "btw.close": (p) => ({ ok: closeBtw(rt, p.threadId) }),
     "process.kill": async (p) => {
       if (!rt.agents.has(p.agentId)) throw new Error(`no agent ${p.agentId}`)
       const pid = Number(p.pid)
@@ -209,8 +249,10 @@ export function startControlServer(
     "agent.handback": (p) => handBack(rt, p.agentId),
     "agents.detect": async (p) => ({ adapters: await rt.registry.detectAll(p?.refresh) }),
     "agents.models": async (p) => {
-      const r = await rt.registry.modelInfo(rt.config.agents[p.adapter]?.adapter ?? p.adapter)
-      return r.details.length ? r : { models: r.models }
+      const id = rt.config.agents[p.adapter]?.adapter ?? p.adapter
+      const r = await rt.registry.modelInfo(id)
+      const efforts = rt.registry.get(id)?.capabilities().efforts
+      return { models: r.models, ...(r.details.length ? { details: r.details } : {}), ...(efforts?.length ? { efforts } : {}) }
     },
     "bus.full": (p) => {
       const r = rt.fullText(p)
@@ -330,6 +372,7 @@ export function startControlServer(
     "run.resume": async (p) => ({ agents: await resumeRun(rt, p.runId) }),
     "run.fork": (p) => forkRun(rt, p),
     "workspaces.inUse": () => rt.collab.workspaces.inUse(),
+    "storage.clean": async (p) => (await import("./gc.ts")).cleanNow(rt, { dryRun: !!p?.dryRun }),
     "recipes.list": () => ({
       recipes: listRecipes(rt.projectRoot).map(({ template, ...r }) => ({
         ...r,
@@ -344,6 +387,10 @@ export function startControlServer(
       const busy = [...rt.agents.values()].filter((a) => a.busy && !a.closing).map((a) => a.info.name)
       setTimeout(() => hooks.onShutdown(update), 10)
       return update ? { ok: true, runId: rt.runId, busy } : { ok: true }
+    },
+    "daemon.detach": () => {
+      hooks.onDetach?.()
+      return { ok: true as const }
     },
     "learn.apply": (p) => ({
       ok: true as const,
@@ -394,28 +441,89 @@ export function startControlServer(
   /** Behind by this much: live output is skipped for the client. */
   const LAGGING_BYTES = 1024 * 1024
   const backlog = (conn: Conn) => conn.pendingBytes + (conn.socket.queued?.() ?? 0)
+  const EVENT_TICK_MS = limits.eventTickMs ?? 16
   const TRACE = process.env.BATON_TRACE_IPC === "1"
   // socket.write returns *bytes* written; keep the queue as bytes so partial writes of
   // multi-byte UTF-8 never corrupt the stream.
   // A short write waits for `drain`, and a timer retries too: Windows named pipes don't always
   // report drain, and a stalled queue would freeze the client.
+  /** At most this much is copied into one combined write (a stalled client's queue isn't copied again on every retry). */
+  const COMBINE_BYTES = 256 * 1024
+  // Queued messages go out combined (one syscall per ~256 KB, not one per message).
   const flush = (conn: Conn) => {
     while (conn.pending.length) {
-      const chunk = conn.pending[0] as Uint8Array
-      const written = conn.socket.write(chunk)
-      conn.pendingBytes -= Math.max(0, Math.min(written, chunk.byteLength))
-      if (written >= chunk.byteLength) {
-        conn.pending.shift()
-        conn.meta.shift()
-      } else {
-        conn.pending[0] = chunk.subarray(Math.max(0, written))
-        if (!conn.retry)
-          conn.retry = setTimeout(() => {
-            conn.retry = undefined
-            if (!conn.closed) flush(conn)
-          }, 10)
-        return
+      let n = 1
+      let size = (conn.pending[0] as Uint8Array).byteLength
+      while (n < conn.pending.length && size + (conn.pending[n] as Uint8Array).byteLength <= COMBINE_BYTES) size += (conn.pending[n++] as Uint8Array).byteLength
+      let out = conn.pending[0] as Uint8Array
+      if (n > 1) {
+        out = new Uint8Array(size)
+        let at = 0
+        for (let i = 0; i < n; i++) {
+          out.set(conn.pending[i] as Uint8Array, at)
+          at += (conn.pending[i] as Uint8Array).byteLength
+        }
       }
+      let written = Math.max(0, Math.min(conn.socket.write(out), out.byteLength))
+      conn.pendingBytes -= written
+      const whole = written === out.byteLength
+      // drop the messages written whole; a partly written one stays first, cut to what's left
+      while (conn.pending.length && written > 0 && written >= (conn.pending[0] as Uint8Array).byteLength) {
+        written -= (conn.pending.shift() as Uint8Array).byteLength
+        conn.meta.shift()
+      }
+      if (whole) continue
+      if (written > 0) conn.pending[0] = (conn.pending[0] as Uint8Array).subarray(written)
+      if (!conn.retry)
+        conn.retry = setTimeout(() => {
+          conn.retry = undefined
+          if (!conn.closed) flush(conn)
+        }, 10)
+      return
+    }
+  }
+
+  /**
+   * Queue one message's bytes. A client that fell behind gets its events again later, paced,
+   * instead of everything piling up here. False: the client stopped reading and was dropped.
+   */
+  const enqueue = (conn: Conn, bytes: Uint8Array, meta: Meta): boolean => {
+    conn.pending.push(bytes)
+    conn.meta.push(meta)
+    conn.pendingBytes += bytes.byteLength
+    if (backlog(conn) > MAX_PENDING_BYTES) {
+      resync(conn)
+      // still too much (responses alone): a client that stopped reading is dropped (it reconnects)
+      if (backlog(conn) > MAX_PENDING_BYTES) {
+        conn.pending = []
+        conn.meta = []
+        conn.pendingBytes = 0
+        conn.outbox = []
+        conn.socket.end()
+        return false
+      }
+    }
+    return true
+  }
+
+  /**
+   * Queue the live events gathered since the last tick: token deltas merged, each event's JSON
+   * made once for all clients. Runs before any other message is queued, so order is kept.
+   */
+  const sendOutbox = (conn: Conn) => {
+    if (conn.tick) {
+      clearTimeout(conn.tick)
+      conn.tick = undefined
+    }
+    if (!conn.outbox.length) return
+    const items = conn.outbox
+    conn.outbox = []
+    for (const o of coalesceDeltas(items)) {
+      // unsubscribed, or fell behind meanwhile: the replay reaches this event in the store
+      if (conn.subs.get(o.sub)?.replaying !== false) continue
+      const line = eventLine(o.sub, o.event)
+      if (TRACE) console.error(`[ipc ${Date.now() % 100000}] -> ${line.slice(0, 160)}`)
+      if (!enqueue(conn, encoder.encode(line), { sub: o.sub, seq: o.firstSeq, live: !!o.event.live })) return
     }
   }
 
@@ -494,30 +602,20 @@ export function startControlServer(
       pending: [],
       meta: [],
       pendingBytes: 0,
+      outbox: [],
       socket,
       unsubscribe: () => {},
       peer: new JsonRpcPeer((msg) => {
         if (TRACE && !(msg as { method?: string }).method?.startsWith("event"))
           console.error(`[ipc ${Date.now() % 100000}] -> ${JSON.stringify(msg).slice(0, 160)}`)
         if (conn.closed) return
+        // live events gathered so far go first: a response never overtakes an event before it
+        sendOutbox(conn)
+        if (conn.closed) return
         const bytes = encoder.encode(`${JSON.stringify(msg)}\n`)
         const n = msg as { method?: string; params?: { subscriptionId: string; event: { seq: number; live?: boolean } } }
-        conn.pending.push(bytes)
-        conn.meta.push(n.method === "event" && n.params ? { sub: n.params.subscriptionId, seq: n.params.event.seq, live: !!n.params.event.live } : undefined)
-        conn.pendingBytes += bytes.byteLength
-        // a client that fell behind gets its events again later, paced, instead of everything piling up here
-        if (backlog(conn) > MAX_PENDING_BYTES) {
-          resync(conn)
-          // still too much (responses alone): a client that stopped reading is dropped (it reconnects)
-          if (backlog(conn) > MAX_PENDING_BYTES) {
-            conn.pending = []
-            conn.meta = []
-            conn.pendingBytes = 0
-            conn.socket.end()
-            return
-          }
-        }
-        flush(conn)
+        const meta = n.method === "event" && n.params ? { sub: n.params.subscriptionId, seq: n.params.event.seq, live: !!n.params.event.live } : undefined
+        if (enqueue(conn, bytes, meta)) flush(conn)
       }),
     }
     for (const [method, h] of Object.entries(handlers)) {
@@ -553,11 +651,19 @@ export function startControlServer(
         if (f.replaying) continue
         if (f.agentId && event.agentId !== f.agentId) continue
         if (!matchesType(event.type, f.types)) continue
-        conn.peer.notify("event", { subscriptionId, event })
+        // sent with the rest of this tick's events (one write; token deltas merged)
+        conn.outbox.push({ sub: subscriptionId, event })
+        if (!conn.tick)
+          conn.tick = setTimeout(() => {
+            conn.tick = undefined
+            if (conn.closed) return
+            sendOutbox(conn)
+            flush(conn)
+          }, EVENT_TICK_MS)
       }
     })
     conns.add(conn)
-    hooks.onClientsChanged?.(conns.size)
+    hooks.onClientsChanged?.(conns.size, interactiveCount())
     return conn
   }
   const onData = (conn: Conn, chunk: Uint8Array) => {
@@ -580,12 +686,14 @@ export function startControlServer(
     conn.closed = true
     if (conn.retry) clearTimeout(conn.retry)
     if (conn.pump) clearTimeout(conn.pump)
+    if (conn.tick) clearTimeout(conn.tick)
+    conn.outbox = []
     conn.unsubscribe()
     conn.peer.close()
     conns.delete(conn)
     detachHolds(rt, conn.id)
     rt.leaveViewer(conn.id)
-    hooks.onClientsChanged?.(conns.size)
+    hooks.onClientsChanged?.(conns.size, interactiveCount())
   }
 
   let stopListener: () => void

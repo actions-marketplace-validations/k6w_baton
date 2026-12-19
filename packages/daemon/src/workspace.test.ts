@@ -1,10 +1,11 @@
 import { beforeEach, describe, expect, setDefaultTimeout, test } from "bun:test"
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs"
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { BatonConfig } from "@batonsh/kernel"
+import { reviveWorktree, WIP_SUBJECT } from "./gc.ts"
 import { git } from "./git.ts"
-import { cloneDir, installCommand, runShell, WorkspaceManager } from "./workspace.ts"
+import { cloneDir, installCommand, runShell, savedWorkStays, WorkspaceManager } from "./workspace.ts"
 
 // real git work: slow machines / busy CI need more than the 5s default
 setDefaultTimeout(30_000)
@@ -285,13 +286,29 @@ describe("WorkspaceManager", () => {
     expect((await wm.merge("a1")).status).toBe("merged")
   })
 
-  test("cleanup keeps worktrees with unmerged work, removes merged ones", async () => {
-    const wm = new WorkspaceManager(root, cfg(), "run_x")
+  test("cleanup deletes every folder: unmerged work is saved on the branch and comes back on resume", async () => {
+    const c = cfg()
+    const wm = new WorkspaceManager(root, c, "run_x")
     const w1 = await wm.create("a1", "codex-1", "worktree")
     const w2 = await wm.create("a2", "codex-2", "worktree")
     writeFileSync(join(w1.path, "x.txt"), "keep me\n")
-    expect((await wm.remove("a1")).kept).toBe(true)
-    expect(existsSync(w1.path)).toBe(true)
+    writeFileSync(join(w1.path, "a.txt"), "edited\n")
+    const r = await wm.remove("a1")
+    expect(r.kept).toBe(false)
+    expect(r.reason).toContain(`saved on branch ${w1.branch}`)
+    expect(existsSync(w1.path)).toBe(false)
+    // the work is on the branch, as one "baton wip:" commit
+    expect((await git(root, ["log", "-1", "--format=%s", w1.branch as string])).stdout.trim()).toBe(`${WIP_SUBJECT}codex-1`)
+    expect((await git(root, ["show", `${w1.branch}:x.txt`])).stdout).toBe("keep me\n")
+    // resume: the folder comes back, the saved work uncommitted again, measured against the same base
+    expect(await reviveWorktree(root, w1.path, w1.branch as string, c)).toBe(true)
+    expect(readFileSync(join(w1.path, "x.txt"), "utf8")).toBe("keep me\n")
+    expect(readFileSync(join(w1.path, "a.txt"), "utf8")).toBe("edited\n")
+    expect((await git(w1.path, ["log", "-1", "--format=%s"])).stdout).not.toContain(WIP_SUBJECT)
+    expect((await git(w1.path, ["status", "--porcelain"])).stdout).toContain("x.txt")
+    const wm2 = new WorkspaceManager(root, c, "run_y")
+    wm2.adopt("a1b", "codex-1", w1.path, w1.branch, w1.base)
+    expect((await wm2.refresh("a1b"))?.files.map((f) => f.path).sort()).toEqual(["a.txt", "x.txt"])
     expect((await wm.remove("a2")).kept).toBe(false)
     expect(existsSync(w2.path)).toBe(false)
     expect((await git(root, ["branch", "--list", "baton/*"])).stdout).not.toContain("codex-2")
@@ -405,6 +422,52 @@ describe("WorkspaceManager", () => {
     expect((await git(ws.path, ["status", "--porcelain"])).stdout.trim()).toBe("")
   })
 
+  test("a branch holding saved work is never deleted, even when the work came after the change check", async () => {
+    const wm = new WorkspaceManager(root, cfg(), "run_x")
+    const ws = await wm.create("a1", "codex-1", "worktree")
+    // the race: the check saw nothing, then the agent wrote a file and the save committed it
+    writeFileSync(join(ws.path, "late.txt"), "late\n")
+    const { saveWork } = await import("./gc.ts")
+    const saved = (await saveWork(ws.path, { exclude: ws.exclude, name: "codex-1" })).saved as string
+    expect(await savedWorkStays(root, ws.base as string, saved)).toBe(true)
+    // nothing but the base saved (no work of its own): the branch may go
+    const bare = await wm.create("a2", "codex-2", "worktree")
+    const tree = (await git(root, ["rev-parse", `${bare.base}^{tree}`])).stdout.trim()
+    const same = (await git(root, ["commit-tree", tree, "-m", "wip"])).stdout.trim()
+    expect(await savedWorkStays(root, bare.base as string, same)).toBe(false)
+    // can't tell: it stays
+    expect(await savedWorkStays(root, "0000000000000000000000000000000000000bad", saved)).toBe(true)
+  })
+
+  test("monorepo: a worktree of a project in a subdirectory is saved and restored in that subdirectory", async () => {
+    const top = mkdtempSync(join(tmpdir(), "baton-mono-gc-"))
+    await git(top, ["init", "-q", "-b", "main"])
+    mkdirSync(join(top, "packages", "app"), { recursive: true })
+    writeFileSync(join(top, "root.txt"), "root\n")
+    writeFileSync(join(top, "packages", "app", "a.ts"), "export const a = 1\n")
+    await git(top, ["add", "-A"])
+    await git(top, ["commit", "-q", "-m", "init"])
+    const app = join(top, "packages", "app")
+    const c = cfg()
+    const wm = new WorkspaceManager(app, c, "run_m")
+    const ws = await wm.create("a1", "codex-1", "worktree")
+    expect(ws.path.endsWith(join("packages", "app"))).toBe(true)
+    writeFileSync(join(ws.path, "a.ts"), "export const a = 2\n")
+    writeFileSync(join(ws.path, "new.ts"), "export const n = 1\n")
+    const r = await wm.remove("a1")
+    expect(r.kept).toBe(false)
+    expect(existsSync(ws.root as string)).toBe(false)
+    expect((await git(top, ["show", `${ws.branch}:packages/app/new.ts`])).stdout).toBe("export const n = 1\n")
+    // resume: the whole worktree comes back at its old place, the agent's folder inside it
+    expect(await reviveWorktree(app, ws.path, ws.branch as string, c)).toBe(true)
+    expect(readFileSync(join(ws.path, "a.ts"), "utf8")).toBe("export const a = 2\n")
+    expect(readFileSync(join(ws.path, "new.ts"), "utf8")).toBe("export const n = 1\n")
+    expect(readFileSync(join(ws.root as string, "root.txt"), "utf8")).toBe("root\n")
+    const wm2 = new WorkspaceManager(app, c, "run_m2")
+    wm2.adopt("a1b", "codex-1", ws.path, ws.branch, ws.base)
+    expect((await wm2.refresh("a1b"))?.files.map((f) => f.path).sort()).toEqual(["a.ts", "new.ts"])
+  })
+
   test("remove keeps the worktree when it can't be inspected", async () => {
     const wm = new WorkspaceManager(root, cfg(), "run_x")
     const ws = await wm.create("a1", "codex-1", "worktree")
@@ -489,8 +552,15 @@ describe("WorkspaceManager", () => {
     const wm = new WorkspaceManager(root, cfg(), "run_x")
     const ws = await wm.create("a1", "codex-1", "worktree")
     const nm = join(ws.path, "node_modules")
-    expect(lstatSync(nm).isSymbolicLink()).toBe(false)
     expect(readFileSync(join(nm, "dep", "index.js"), "utf8")).toBe("x")
+    // Linux without reflinks (ext4, the CI runners) or Windows (no copy-on-write clone), and no lockfile
+    // to install from: a link to the project's folder by design (a junction on Windows), never a silent
+    // full copy (see deps.ts)
+    if (process.platform !== "darwin" && lstatSync(nm).isSymbolicLink()) {
+      expect(realpathSync(nm)).toBe(realpathSync(join(root, "node_modules")))
+      return
+    }
+    expect(lstatSync(nm).isSymbolicLink()).toBe(false)
     // installing in the worker doesn't touch the user's checkout
     writeFileSync(join(nm, "dep", "added.js"), "y")
     expect(existsSync(join(root, "node_modules", "dep", "added.js"))).toBe(false)
@@ -558,6 +628,67 @@ describe("WorkspaceManager", () => {
     writeFileSync(join(w2.path, "f.txt"), lines({ 1: "one", 2: "deux" }))
     await wm.refresh("a2")
     expect(await wm.conflictsFor("a1")).toEqual([{ with: "a2", files: ["f.txt"] }])
+  })
+
+  test("Baton's runtime files in .baton/ are not copied into worktrees and never count as an agent's work", async () => {
+    mkdirSync(join(root, ".baton/full/r1"), { recursive: true })
+    mkdirSync(join(root, ".baton/roles"), { recursive: true })
+    writeFileSync(join(root, ".baton/notes.md"), "team notes\n")
+    writeFileSync(join(root, ".baton/learned.json"), "[]\n")
+    writeFileSync(join(root, ".baton/full/r1/out.txt"), "x\n")
+    writeFileSync(join(root, ".baton/roles/tester.md"), "user-authored role\n")
+    const wm = new WorkspaceManager(root, cfg(), "run_rt")
+    const w1 = await wm.create("a1", "codex-1", "worktree")
+    const w2 = await wm.create("a2", "claude-1", "worktree")
+    expect(existsSync(join(w1.path, ".baton/notes.md"))).toBe(false)
+    expect(existsSync(join(w1.path, ".baton/full"))).toBe(false)
+    expect(readFileSync(join(w1.path, ".baton/roles/tester.md"), "utf8")).toBe("user-authored role\n")
+    // the daemon writes them in both worktrees, differently: no change, no conflict
+    for (const [w, n] of [
+      [w1, "one"],
+      [w2, "two"],
+    ] as const) {
+      mkdirSync(join(w.path, ".baton/reports"), { recursive: true })
+      writeFileSync(join(w.path, ".baton/notes.md"), `${n}\n`)
+      writeFileSync(join(w.path, ".baton/reports/r.md"), `${n}\n`)
+      writeFileSync(join(w.path, ".baton/state.db-wal"), n)
+    }
+    writeFileSync(join(w1.path, "a.ts"), "export const a = 'one'\nexport const b = 2\nexport const c = 3\n")
+    writeFileSync(join(w2.path, ".baton/roles/tester.md"), "edited role\n")
+    expect((await wm.refresh("a1"))?.files.map((f) => f.path)).toEqual(["a.ts"])
+    expect((await wm.refresh("a2"))?.files.map((f) => f.path)).toEqual([".baton/roles/tester.md"])
+    expect(await wm.conflictsFor("a1")).toEqual([])
+    expect((await wm.merge("a1")).status).toBe("merged")
+    expect((await wm.merge("a2")).status).toBe("merged")
+    expect(readFileSync(join(root, ".baton/notes.md"), "utf8")).toBe("team notes\n")
+    expect(existsSync(join(root, ".baton/reports"))).toBe(false)
+    expect(readFileSync(join(root, ".baton/roles/tester.md"), "utf8")).toBe("edited role\n")
+  })
+
+  test("a runtime file in the base snapshot but excluded later is neither in the diff nor merged as a deletion", async () => {
+    // the user has .baton/notes.md committed
+    mkdirSync(join(root, ".baton"), { recursive: true })
+    writeFileSync(join(root, ".baton/notes.md"), "committed notes\n")
+    await git(root, ["add", "-A"])
+    await git(root, ["commit", "-q", "-m", "notes"])
+    const wm = new WorkspaceManager(root, cfg(), "run_del")
+    const ws = await wm.create("a1", "codex-1", "worktree")
+    // a base taken before the file was excluded holds a copy the worktree's HEAD doesn't
+    const env = { GIT_INDEX_FILE: join(mkdtempSync(join(tmpdir(), "baton-idx-")), "index") }
+    await git(root, ["read-tree", ws.base as string], { env })
+    const blob = (await git(root, ["hash-object", "-w", "--stdin"], { input: "old copy\n" })).stdout.trim()
+    await git(root, ["update-index", "--add", "--cacheinfo", `100644,${blob},.baton/learned.json`], { env })
+    const tree = (await git(root, ["write-tree"], { env })).stdout.trim()
+    ws.base = (await git(root, ["commit-tree", tree, "-p", ws.base as string, "-m", "old base"])).stdout.trim()
+    // …and the agent's worktree lost both (deleted / never copied)
+    rmSync(join(ws.path, ".baton/notes.md"))
+    writeFileSync(join(ws.path, "new.ts"), "export {}\n")
+    expect((await wm.refresh("a1", { exact: true }))?.files.map((f) => f.path)).toEqual(["new.ts"])
+    writeFileSync(join(root, ".baton/learned.json"), "user copy\n")
+    expect((await wm.merge("a1")).status).toBe("merged")
+    expect(readFileSync(join(root, ".baton/notes.md"), "utf8")).toBe("committed notes\n")
+    expect(readFileSync(join(root, ".baton/learned.json"), "utf8")).toBe("user copy\n")
+    expect(existsSync(join(root, "new.ts"))).toBe(true)
   })
 
   test("diff stats count every line of large new and modified files", async () => {
@@ -639,7 +770,7 @@ describe("dependency folders: clone → install → symlink", () => {
       },
     })
     expect(ok).toBe(true)
-    expect(calls).toEqual([["cp", "--reflink=auto", "-R", join(p, "node_modules"), join(wt, "node_modules")]])
+    expect(calls).toEqual([["cp", "--reflink=always", "-R", join(p, "node_modules"), join(wt, "node_modules")]])
   })
 
   test("clone fails → the project's package manager installs into the worktree", async () => {

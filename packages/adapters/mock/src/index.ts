@@ -13,6 +13,9 @@
  *            a prompt saying "ask me" does the same before the work starts
  *   showcase: (`baton demo`) named todo items, a context-window reading and a code block in the
  *            closing reply, so the demo shows what a real agent's card looks like
+ *   context: report a context-window reading (as showcase does) without the rest of the showcase
+ *   quota:   a `quota.updated` payload ({ vendor, windows, … }) reported once at start
+ *   contextControl: false turns off /compact and /clear (to test "not supported")
  *   delegate: (orchestrator) really coordinate through Baton's bus tools: spawn workers for the
  *            task, wait for their results and summarise — a full offline run for SDK scripts
  *            and tests (`[agents.mock] options = { delegate = true }` or orchestrator.agent = "mock")
@@ -28,9 +31,13 @@ import {
   deferred,
   diffLines,
   diffStat,
+  type EffortLevel,
+  type ModelDetail,
   newId,
   type PromptInput,
   type SessionConfig,
+  type SideQuestionInput,
+  type SideQuestionResult,
 } from "@batonsh/protocol"
 
 type Persona = "claude" | "codex" | "generic"
@@ -105,7 +112,15 @@ export const mockAdapter: AgentAdapter = {
       permissions: true,
       mcp: true,
       models: ["mock-fast", "mock-smart"],
+      efforts: ["low", "medium", "high"],
     }
+  },
+  /** The fast model has fewer effort levels than the smart one (tests for per-model checks). */
+  async modelDetails(): Promise<ModelDetail[]> {
+    return [
+      { id: "mock-fast", efforts: ["low", "medium"] },
+      { id: "mock-smart", efforts: ["low", "medium", "high"] },
+    ]
   },
   async start(cfg: SessionConfig, ctx): Promise<AgentSession> {
     return new MockSession(cfg, ctx.emit, ctx.signal)
@@ -124,6 +139,8 @@ class MockSession implements AgentSession {
   private pendingQuestions = new Map<string, ReturnType<typeof deferred<Record<string, string> | null | false>>>()
   private sessionId: string
   private usage = { input: 0, cachedInput: 0, output: 0, reasoning: 0, costUsd: 0 }
+  /** Simulated tokens in the context window (option context / showcase). */
+  private ctxNow = 9_000
   private turn = 0
   private currentTurnId?: string
   private closed = false
@@ -148,17 +165,66 @@ class MockSession implements AgentSession {
     signal.addEventListener("abort", () => void this.close())
     queueMicrotask(() => {
       this.emit({ type: "agent.session", data: { sessionId: this.sessionId } })
-      this.emit({ type: "agent.updated", data: { version: "1.0.0", model: cfg.model ?? "mock-fast" } })
+      this.emit({ type: "agent.updated", data: { version: "1.0.0", model: cfg.model ?? "mock-fast", ...(cfg.effort ? { effort: cfg.effort } : {}) } })
       this.emit({ type: "agent.status", data: { status: "ready" } })
+      const quota = o.quota as { vendor?: unknown; windows?: unknown } | undefined
+      if (quota && typeof quota.vendor === "string" && Array.isArray(quota.windows))
+        this.emit({ type: "quota.updated", data: quota as Extract<AgentEvent, { type: "quota.updated" }>["data"] })
     })
+    if (o.contextControl === false) {
+      this.compact = undefined
+      this.clear = undefined
+    }
+  }
+
+  /** `/compact`: the simulated context shrinks to a quarter (a summary), the history to one line. */
+  compact?: (instructions?: string) => Promise<void> = async (instructions) => {
+    if (this.closed) throw new Error("mock session is closed")
+    const n = this.history.length
+    this.history.splice(0, n, `(summary of ${n} message${n === 1 ? "" : "s"}${instructions ? `; focus: ${instructions}` : ""})`)
+    this.ctxNow = Math.ceil(this.ctxNow / 4)
+    this.emitUsage()
+  }
+
+  /** `/clear`: the history and the simulated context start over; the session id stays. */
+  clear?: () => Promise<void> = async () => {
+    if (this.closed) throw new Error("mock session is closed")
+    this.history.splice(0)
+    this.ctxNow = 0
+    this.emitUsage()
   }
 
   resumeId(): string {
     return this.sessionId
   }
 
+  /** What the session was told, in order (its "history"; the latest 50). */
+  readonly history: string[] = []
+  private remember(text: string) {
+    this.history.push(text)
+    if (this.history.length > 50) this.history.shift()
+  }
+
+  /**
+   * `/btw` (option `fork: false` turns it off): a fake fork answers from a copy of the history
+   * as it stands, without touching the session (its turn, queue and history stay as they are).
+   */
+  async sideQuestion(q: SideQuestionInput): Promise<SideQuestionResult> {
+    if (this.closed || this.cfg.options?.fork === false) throw new Error("mock: no session to fork")
+    const seen = [...this.history]
+    const last = seen.at(-1)
+    const text = `(fork of ${this.cfg.name}) You asked: ${q.text.split("\n").at(-1)}\n\nSo far I was told ${seen.length} thing${seen.length === 1 ? "" : "s"}${last ? `; the latest: "${last.slice(0, 120)}"` : ""}.`
+    for (const word of text.split(/(?<= )/)) {
+      if (q.signal.aborted) throw new Error("closed")
+      q.onDelta(word)
+      if (this.speed > 0) await new Promise((r) => setTimeout(r, 15 * this.speed))
+    }
+    return { text, costUsd: 0.001 }
+  }
+
   async prompt(input: PromptInput): Promise<void> {
     if (this.closed) throw new Error("mock session is closed")
+    this.remember(input.text)
     if (this.running) {
       this.queue.push(input)
       return
@@ -169,6 +235,7 @@ class MockSession implements AgentSession {
   async steer(input: PromptInput): Promise<void> {
     if (this.closed) throw new Error("mock session is closed")
     if (!this.running) return this.prompt(input)
+    this.remember(input.text)
     this.steered.push(input)
   }
 
@@ -190,6 +257,20 @@ class MockSession implements AgentSession {
 
   async answerQuestion(requestId: string, answers: Record<string, string> | null): Promise<void> {
     this.pendingQuestions.get(requestId)?.resolve(answers)
+  }
+
+  async setModel(model: string): Promise<void> {
+    if (this.closed) throw new Error("mock session is closed")
+    this.cfg = { ...this.cfg, model }
+    this.emit({ type: "agent.updated", data: { model } })
+  }
+
+  /** The mock changes effort at once (tests read it back from agent.updated). */
+  async setEffort(effort: EffortLevel | null): Promise<"now" | "next-turn"> {
+    if (this.closed) throw new Error("mock session is closed")
+    this.cfg = { ...this.cfg, effort: effort ?? undefined }
+    this.emit({ type: "agent.updated", data: { effort: effort ?? "" } })
+    return "now"
   }
 
   async setApproval(mode: ApprovalMode): Promise<void> {
@@ -241,7 +322,13 @@ class MockSession implements AgentSession {
     this.usage.cachedInput += Math.floor(input * 0.6)
     this.usage.output += output
     this.usage.costUsd += (input * 3 + output * 15) / 1_000_000
-    const context = this.cfg.options?.showcase ? { contextTokens: Math.min(190_000, 9_000 + this.usage.input * 3), contextLimit: 200_000 } : {}
+    this.ctxNow = Math.min(190_000, this.ctxNow + input * 3)
+    this.emitUsage()
+  }
+
+  private emitUsage() {
+    const o = this.cfg.options
+    const context = o?.showcase || o?.context ? { contextTokens: this.ctxNow, contextLimit: 200_000 } : {}
     this.emit({ type: "usage.updated", data: { ...this.usage, ...context, mode: "cumulative", source: "reported" } })
   }
 
@@ -372,7 +459,8 @@ class MockSession implements AgentSession {
 
   /** Call one of Baton's bus tools over its MCP endpoint (stateless streamable HTTP, JSON responses). */
   private async busTool(name: string, args: Record<string, unknown>): Promise<string> {
-    const server = this.cfg.mcpServers?.find((s) => s.name === "baton") ?? this.cfg.mcpServers?.[0]
+    const remote = this.cfg.mcpServers?.filter((s) => s.type !== "stdio") ?? []
+    const server = remote.find((s) => s.name === "baton") ?? remote[0]
     if (!server) throw new Error("no baton MCP server")
     const toolCallId = newId("tc")
     this.emit({

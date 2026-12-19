@@ -6,8 +6,9 @@
 import { existsSync } from "node:fs"
 import { type FeedItem, formatCost, formatDuration, RunState, titleFromTask } from "@batonsh/kernel"
 import type { AgentInfo, BatonEvent } from "@batonsh/protocol"
+import { reviveWorktree } from "./gc.ts"
 import { renderRunReport } from "./report-html.ts"
-import type { AgentRuntime, Runtime } from "./runtime.ts"
+import { type AgentRuntime, DAEMON_RESTARTED, type Runtime } from "./runtime.ts"
 import type { UndoEntry } from "./workspace.ts"
 
 export interface RunSummary {
@@ -214,6 +215,16 @@ export function exportRun(rt: Runtime, runId: string, format: "md" | "jsonl" | "
       case "tool.call":
         out.push(`- \`${name(e.agentId)}\` ${e.data.title}`)
         break
+      // `/btw`: shown to the user only, never part of the agent's conversation
+      case "btw.asked":
+        out.push(`- _side question (/btw) to ${e.data.agent}${e.data.path === "digest" ? ", from a summary" : ""}:_ ${e.data.question.split("\n")[0]}`)
+        break
+      case "btw.answered":
+        out.push(
+          `  - _side answer from ${name(e.data.agentId)} (not in its context):_ ${(e.data.error ?? e.data.text).split("\n").join(" ").slice(0, 600)}`,
+          "",
+        )
+        break
       case "bus.message":
         if (e.data.kind !== "heartbeat" && e.data.kind !== "progress") out.push(`- ⇄ ${name(e.data.from)} → ${name(e.data.to)}: ${e.data.body.split("\n")[0]}`)
         break
@@ -235,30 +246,32 @@ export function exportRun(rt: Runtime, runId: string, format: "md" | "jsonl" | "
 }
 
 /** The events that say which agents a run had and how each one ended. */
-const LIFECYCLE_TYPES = ["agent.spawned", "agent.updated", "agent.session", "agent.exited", "workspace.created", "workspace.removed", "run.ended"]
+export const LIFECYCLE_TYPES = ["agent.spawned", "agent.updated", "agent.session", "agent.exited", "workspace.created", "workspace.removed", "run.ended"]
 /** Runs from before 0.3.7 don't list their agents in run.ended: exits this close to it were the shutdown. */
 const SHUTDOWN_WINDOW_MS = 15_000
 
-interface PastAgent {
+export interface PastAgent {
   info: AgentInfo
   session?: string
   workspace?: { path: string; branch?: string; base?: string; mode: string }
+  /** Its worktree as last created, even when later removed (its branch may still hold its saved work). */
+  lastWorkspace?: { path: string; branch?: string; base?: string; mode: string }
   exitedAt?: number
+  /** When it was spawned (a run.ended before that doesn't speak for it). */
+  spawnedAt?: number
+  /** Its exit was the daemon dying, recorded when the run continued: it was still running. */
+  restarted?: boolean
 }
 
-/**
- * The agents a resume brings back: the ones still running when the run ended (or when the
- * daemon died). Agents that were killed, failed or finished before that stay gone; an agent
- * spawned again under the same name counts once, as its latest self.
- */
-export function resumableAgents(events: BatonEvent[]): { oldId: string; agent: PastAgent }[] {
+/** Every agent the lifecycle events mention, as it was last seen, plus how the run ended. */
+function foldPast(events: BatonEvent[]): { agents: Map<string, PastAgent>; ended: { ts: number; agents?: string[] } | undefined } {
   const agents = new Map<string, PastAgent>()
   let ended: { ts: number; agents?: string[] } | undefined
   for (const e of events) {
     const a = e.agentId ? agents.get(e.agentId) : undefined
     switch (e.type) {
       case "agent.spawned":
-        agents.set(e.data.agentId, { info: { ...e.data } })
+        agents.set(e.data.agentId, { info: { ...e.data }, spawnedAt: e.ts })
         break
       case "agent.updated":
         if (a) for (const [k, v] of Object.entries(e.data)) if (v !== undefined) (a.info as Record<string, unknown>)[k] = v
@@ -267,10 +280,13 @@ export function resumableAgents(events: BatonEvent[]): { oldId: string; agent: P
         if (a) a.session = e.data.sessionId
         break
       case "agent.exited":
-        if (a) a.exitedAt ??= e.ts
+        if (a && a.exitedAt === undefined) {
+          a.exitedAt = e.ts
+          if (e.data.reason === DAEMON_RESTARTED) a.restarted = true
+        }
         break
       case "workspace.created":
-        if (a) a.workspace = e.data
+        if (a) a.workspace = a.lastWorkspace = e.data
         break
       case "workspace.removed":
         if (a && !e.data.kept) a.workspace = undefined
@@ -280,9 +296,20 @@ export function resumableAgents(events: BatonEvent[]): { oldId: string; agent: P
         break
     }
   }
+  return { agents, ended }
+}
+
+/**
+ * The agents a resume brings back: the ones still running when the run ended (or when the
+ * daemon died). Agents that were killed, failed or finished before that stay gone; an agent
+ * spawned again under the same name counts once, as its latest self.
+ */
+export function resumableAgents(events: BatonEvent[]): { oldId: string; agent: PastAgent }[] {
+  const { agents, ended } = foldPast(events)
   const alive = (id: string, a: PastAgent) => {
-    if (ended?.agents) return ended.agents.includes(id)
-    if (a.exitedAt === undefined) return true
+    // run.ended lists who was running then; an agent spawned after it (a continued run) isn't on it
+    if (ended?.agents && (a.spawnedAt === undefined || a.spawnedAt <= ended.ts)) return ended.agents.includes(id)
+    if (a.exitedAt === undefined || a.restarted) return true
     return !!ended && ended.ts - a.exitedAt <= SHUTDOWN_WINDOW_MS
   }
   const byName = new Map<string, { oldId: string; agent: PastAgent }>()
@@ -325,7 +352,23 @@ export function undoEntries(events: BatonEvent[], ids: Map<string, string> = new
  * come back with their native sessions (adapters that support resume) and their worktrees.
  * Only lifecycle events and each agent's latest events are read, so a big run resumes quickly.
  */
-export async function resumeRun(rt: Runtime, runId: string): Promise<string[]> {
+export function resumeRun(rt: Runtime, runId: string): Promise<string[]> {
+  // the daemon (continuing an unfinished run), the CLI and an update restart can all ask at once:
+  // one resume per run at a time, the others share it
+  const runs = resuming.get(rt) ?? new Map<string, Promise<string[]>>()
+  resuming.set(rt, runs)
+  const inFlight = runs.get(runId)
+  if (inFlight) return inFlight
+  const p = doResume(rt, runId).finally(() => {
+    if (runs.get(runId) === p) runs.delete(runId)
+  })
+  runs.set(runId, p)
+  return p
+}
+
+const resuming = new WeakMap<Runtime, Map<string, Promise<string[]>>>()
+
+async function doResume(rt: Runtime, runId: string): Promise<string[]> {
   const events = rt.store.query({ runId, types: LIFECYCLE_TYPES })
   if (!events.length) throw new Error(`no run ${runId}`)
   const history = (oldId: string, newId: string) => {
@@ -349,7 +392,8 @@ export async function resumeRun(rt: Runtime, runId: string): Promise<string[]> {
   try {
     rt.planDoc.adopt(runId)
   } catch {}
-  const live = new Set([...rt.agents.values()].filter((a) => !a.closing).map((a) => a.info.name.toLowerCase()))
+  // read per agent, not once: what started meanwhile (another resume, a spawn) counts too
+  const live = () => new Set([...rt.agents.values()].filter((a) => !a.closing).map((a) => a.info.name.toLowerCase()))
   // the lead first: a message typed meanwhile waits for it instead of starting a fresh lead
   const resumable = resumableAgents(events).sort((x, y) => Number(!!y.agent.info.isOrchestrator) - Number(!!x.agent.info.isOrchestrator))
   for (const { oldId, agent } of resumable) {
@@ -360,22 +404,9 @@ export async function resumeRun(rt: Runtime, runId: string): Promise<string[]> {
       if (r.started) started.push(r.lead.info.name)
       continue
     }
-    if (live.has(info.name.toLowerCase())) continue
-    const ws = agent.workspace
-    const adopt = ws?.mode === "worktree" && existsSync(ws.path) ? ws : undefined
+    if (live().has(info.name.toLowerCase())) continue
     try {
-      const a = await rt.spawn({
-        adapter: info.adapter,
-        name: info.name,
-        label: info.label,
-        model: info.model,
-        role: info.role,
-        approval: info.approval as never,
-        resumeId: agent.session,
-        // a session that can't be resumed starts fresh with its checkpoint, worktree state and task
-        restore: { runId, agentId: oldId },
-        adoptWorkspace: adopt ? { path: adopt.path, branch: adopt.branch, base: adopt.base } : undefined,
-      })
+      const a = await resumeWorker(rt, runId, oldId, agent)
       ids.set(oldId, a.agentId)
       history(oldId, a.agentId)
       started.push(a.name)
@@ -391,6 +422,46 @@ export async function resumeRun(rt: Runtime, runId: string): Promise<string[]> {
 }
 
 /**
+ * Bring one past worker back: its worktree (checked out again from its branch when the folder was
+ * removed, saved work included), then a new agent resuming its native session (or, where that can't
+ * be resumed, a fresh one carrying its checkpoint). Throws when it can't start.
+ */
+export async function resumeWorker(rt: Runtime, runId: string, oldId: string, agent: PastAgent): Promise<AgentInfo> {
+  const info = agent.info
+  // a worktree retired when the agent exited (its work saved on its branch) is no longer its "workspace",
+  // but the branch is still there: reviveWorktree checks it out again, or finds nothing and a fresh one is made
+  const ws = agent.workspace ?? agent.lastWorkspace
+  if (ws?.mode === "worktree" && !existsSync(ws.path) && ws.branch)
+    await reviveWorktree(rt.projectRoot, ws.path, ws.branch, rt.config.workspace).catch((e) =>
+      rt.emit({ type: "log", data: { level: "warn", message: `resume ${info.name}: ${e instanceof Error ? e.message : e}` } }),
+    )
+  const adopt = ws?.mode === "worktree" && existsSync(ws.path) ? ws : undefined
+  return rt.spawn({
+    adapter: info.adapter,
+    name: info.name,
+    label: info.label,
+    model: info.model,
+    ...(info.effort ? { effort: info.effort } : {}),
+    role: info.role,
+    // a planning agent's approval reads "ask" (Baton holds it there): it goes back to the one it had
+    approval: ((info.mode === "plan" && info.planApproval) || info.approval) as never,
+    // still planning when the run stopped: it comes back read-only until you approve its plan
+    ...(info.mode === "plan" ? { mode: "plan" as const } : {}),
+    resumeId: agent.session,
+    // a session that can't be resumed starts fresh with its checkpoint, worktree state and task
+    restore: { runId, agentId: oldId },
+    adoptWorkspace: adopt ? { path: adopt.path, branch: adopt.branch, base: adopt.base } : undefined,
+  })
+}
+
+/** The latest worker of `runId` called `name`, alive or not (for `/revive`). */
+export function pastWorker(events: BatonEvent[], name: string): { oldId: string; agent: PastAgent } | undefined {
+  const found = [...foldPast(events).agents].filter(([, a]) => !a.info.isOrchestrator && a.info.name.toLowerCase() === name.toLowerCase())
+  const last = found.at(-1)
+  return last ? { oldId: last[0], agent: last[1] } : undefined
+}
+
+/**
  * Bring a past run's lead back with its own conversation (native session). A lead that is
  * already up makes way unless it is busy: showing the old transcript on a lead that has a
  * different conversation is what made "continue" land in a new chat. A busy lead keeps its
@@ -399,7 +470,14 @@ export async function resumeRun(rt: Runtime, runId: string): Promise<string[]> {
 async function resumeLead(rt: Runtime, runId: string, oldId: string, agent: PastAgent): Promise<{ lead: AgentRuntime; started: boolean; shown?: boolean }> {
   const info = agent.info
   const restore = { runId, agentId: oldId }
-  const params = { adapter: info.adapter, model: info.model, label: info.label, resumeId: agent.session, restore }
+  const params = {
+    adapter: info.adapter,
+    model: info.model,
+    ...(info.effort ? { effort: info.effort } : {}),
+    label: info.label,
+    resumeId: agent.session,
+    restore,
+  }
   const ours = (a: AgentRuntime) => a.restoredFrom?.runId === runId && a.restoredFrom.agentId === oldId
   const prior = rt.orchestrator()
   // this run is already back (resumed twice): nothing to do

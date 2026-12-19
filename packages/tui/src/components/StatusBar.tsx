@@ -15,7 +15,7 @@ import { useUi } from "../context.ts"
 import { layoutLabel } from "../layout-presets.ts"
 import { type Line, type Seg, width as sw } from "../lines.ts"
 import { fmtMem, memPressure } from "../memory.ts"
-import { contextPct } from "../models.ts"
+import { contextPct, modelWithEffort } from "../models.ts"
 import { burnRate, ctxBar, formatElapsed, parseAnsi, StatusCommand, statusPayload } from "../status-line.ts"
 import { onColor } from "../ui/Frame.tsx"
 import { toStyled } from "../ui/styled.ts"
@@ -264,7 +264,10 @@ export function StatusBar(props: { width: number }) {
         const text = presenceText(run.viewers, ui.me, 2)
         return text ? { text: `◎ ${text}`, fg: t.info } : undefined
       })(),
-      model: lead?.model ? { text: lead.model, fg: t.statusText } : undefined,
+      model: (() => {
+        const text = lead ? modelWithEffort(lead.model, lead.effort) : modelWithEffort(run.leadModel, run.leadEffort)
+        return text ? { text, fg: t.statusText } : undefined
+      })(),
       ctx: ctx !== undefined ? { text: `ctx ${ctx}%`, fg: ctxTone(ctx, t), bold: ctx >= 80 } : undefined,
       ctx_bar:
         ctx !== undefined
@@ -317,19 +320,21 @@ export function StatusBar(props: { width: number }) {
     }
     const style = ui.prefs.status_style ?? "plain"
     const noBranch = (segs: Seg[]) => (run.branch ? segs : segs.filter((s) => s.text !== "@"))
+    // streamer mode: always visible, so nobody forgets it is on (or thinks it is on when it is not)
+    const streamer: Seg | undefined = ui.prefs.streamer ? { text: " ◉ STREAMER ", fg: t.background, bg: t.warning, bold: true } : undefined
     const line = renderStatusRow(
       templateChips(ui.config.ui.status_left, vars, t.statusText),
       templateChips(ui.config.ui.status_right, vars, t.statusText).map((c) => ({ ...c, segs: noBranch(c.segs) })),
       {
         style,
-        width: props.width,
+        width: props.width - (streamer ? streamer.text.length + 1 : 0),
         theme: t,
         // plain keeps the template's own punctuation exactly
         plainLeft: renderTemplate(ui.config.ui.status_left, vars, t.statusText),
         plainRight: noBranch(renderTemplate(ui.config.ui.status_right, vars, t.statusText)),
       },
     )
-    return toStyled([line], props.width)
+    return toStyled([streamer ? { ...line, segs: [streamer, { text: " " }, ...line.segs] } : line], props.width)
   })
   const bg = () => (ui.prefs.status_style === "plain" || ui.prefs.status_style === "powerline" ? ui.theme().statusBar : ui.theme().background)
   return (

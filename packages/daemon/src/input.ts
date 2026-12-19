@@ -9,18 +9,34 @@
  */
 import { resolve } from "node:path"
 import { addNote, FEATURES, type FeatureKey, isFeature, readNotes, setFeature } from "@batonsh/kernel"
-import { runCapture, shellCommand } from "@batonsh/protocol"
+import { resolveEffort, runCapture, shellCommand } from "@batonsh/protocol"
+import { collectImages } from "./attachments.ts"
+import { askBtw, btwLimits, closeBtw, parseBtw } from "./btw.ts"
+import { CONTEXT_COMMANDS, runContextCommand } from "./context-cmd.ts"
+import { commandsListing, runCustomCommand, warnCustomCommands } from "./custom-commands.ts"
 import { forgetRawConfig } from "./extra-config.ts"
+import { inlineFileMentions, mentionedPaths } from "./file-mentions.ts"
+import { FORK_COMMANDS, runForkCommand } from "./fork-cmd.ts"
 import { fetchIssue, issueTask, openPr, planPr } from "./github.ts"
+import { describeHooks } from "./hooks.ts"
+import { runDoctor, runInit, runLogin } from "./inapp-cli.ts"
+import { MCP_USAGE, mcpCommand, splitWords } from "./mcp-servers.ts"
+import { runMemoryCommand } from "./memory-cmd.ts"
 import { moveSession, projectWarning } from "./move.ts"
+import { isStartingNewChat, startNewChat } from "./newchat.ts"
+import { PERMISSIONS_USAGE, permissionsCommand } from "./permissions-cmd.ts"
+import { planCommand } from "./planmode.ts"
 import { formatPoll, startPoll } from "./poll.ts"
 import { listRecipes, renderRecipe } from "./recipes.ts"
 import { remoteInputRefusal } from "./remote-allow.ts"
+import { REWIND_USAGE, rewindCommand } from "./rewind.ts"
 import type { Runtime } from "./runtime.ts"
 import { type Clock, describeWhen, scheduleLines, schedulerFor, splitSchedule } from "./schedule.ts"
 import { formatSelftest, realEstimate, runSelftest, type SelftestOptions, type SelftestReport, selftestOverrides, selftestTargets } from "./selftest.ts"
+import { cancelShells, parseShellPass, shellPassRefusal, trackShell } from "./shell-pass.ts"
 import { cancelSkillAdd, confirmSkillAdd, previewSkillAdd, removeSkill, skillsGallery } from "./skills-gallery.ts"
 import { specFirstTask } from "./spec.ts"
+import { runStyleCommand, styleListing } from "./styles.ts"
 import { handBack } from "./takeover.ts"
 import { describeMembers, noteRecipe, readTeams, recipeUsed, removeTeam, saveTeam, teamLines } from "./teams.ts"
 import { parsePrList, startTrain, trainFor } from "./train.ts"
@@ -52,10 +68,17 @@ const SHELL_MAX_OUTPUT = 64_000
  * `!!command`: the user runs a shell command in the project root. It goes through the policy like
  * any execute action — the user typed it, so it is allowed whatever the rules say — and is logged.
  */
-export async function runUserShell(rt: Runtime, command: string, opts: { who?: string; timeoutMs?: number } = {}): Promise<ShellRun> {
+export async function runUserShell(
+  rt: Runtime,
+  command: string,
+  opts: { who?: string; timeoutMs?: number; signal?: AbortSignal; prefix?: string } = {},
+): Promise<ShellRun> {
   const who = opts.who ?? "user"
   const decision = rt.policy.decide({ agentId: "user", agentName: who, adapter: "user", title: `Bash(${command})`, kind: "execute", detail: command })
-  rt.emit({ type: "log", data: { level: "info", message: `${who} ran !!${command} in ${rt.projectRoot} (policy: ${decision}; allowed: typed by the user)` } })
+  rt.emit({
+    type: "log",
+    data: { level: "info", message: `${who} ran ${opts.prefix ?? "!!"}${command} in ${rt.projectRoot} (policy: ${decision}; allowed: typed by the user)` },
+  })
   const started = Date.now()
   const timeoutMs = opts.timeoutMs ?? SHELL_TIMEOUT_MS
   // only a tail is ever held (`!!yes` must not fill the daemon's memory); the rest is drained and dropped
@@ -63,6 +86,7 @@ export async function runUserShell(rt: Runtime, command: string, opts: { who?: s
     cwd: rt.projectRoot,
     timeoutMs,
     maxBytes: SHELL_MAX_OUTPUT * 4,
+    signal: opts.signal,
   }).catch((e: unknown) => ({
     code: null as number | null,
     stdout: "",
@@ -75,29 +99,40 @@ export async function runUserShell(rt: Runtime, command: string, opts: { who?: s
     output = `… (${r.dropped ? `earlier output (${r.dropped} bytes) and ${cut}` : cut} characters cut)\n${output.slice(-SHELL_MAX_OUTPUT)}`
   }
   if (r.timedOut) output += `${output ? "\n" : ""}(timed out after ${Math.round(timeoutMs / 1000)}s — stopped)`
-  const run = { command, output, exitCode: r.timedOut ? null : r.code, timedOut: r.timedOut, durationMs: Date.now() - started }
-  rt.emit({ type: "log", data: { level: run.exitCode === 0 ? "info" : "warn", message: `!!${command} → ${r.timedOut ? "timed out" : `exit ${r.code}`}` } })
+  if (r.aborted) output += `${output ? "\n" : ""}(cancelled)`
+  const run = { command, output, exitCode: r.timedOut || r.aborted ? null : r.code, timedOut: r.timedOut, durationMs: Date.now() - started }
+  rt.emit({
+    type: "log",
+    data: {
+      level: run.exitCode === 0 ? "info" : "warn",
+      message: `${opts.prefix ?? "!!"}${command} → ${r.timedOut ? "timed out" : r.aborted ? "cancelled" : `exit ${r.code}`}`,
+    },
+  })
   return run
 }
 
 export const DAEMON_COMMANDS: Record<string, string> = {
   spawn: "/spawn <adapter|profile> [count] [label…] — start agents (e.g. /spawn codex 5 typo hunt)",
+  new: "/new [force] — end this chat and start an empty one (the old one stays in /history)",
   kill: "/kill <name|all> — stop agents",
   interrupt: "/interrupt <name|all> — interrupt current turns",
   mode: "/mode <orchestrator|solo|…> — switch orchestrator playbook",
   autonomy: "/autonomy <normal|ask|auto|yolo> — how freely every agent acts (shift+tab cycles)",
   yolo: "/yolo — toggle YOLO for every agent: no prompts, no sandbox",
   model: "/model <name> <model> — switch an agent's model",
+  effort: "/effort [<name|orchestrator> <level>] — reasoning effort (low … max) for agents that support it; no arguments lists them",
   label: "/label <name> <text> — set an agent's card label",
   rename: "/rename <name> <new-name>",
   agents: "/agents — list agents and installed adapters",
   merge: "/merge <agent|all> — merge worktree changes into the project",
   undo: "/undo [agent] — undo the last merge (three-way: later edits are kept)",
+  rewind: REWIND_USAGE,
   sync: "/sync <agent> — bring the project's latest state into an agent's worktree",
   review: "/review <agent> [reviewer] — cross-vendor review of an agent's changes",
   diff: "/diff <agent> — show what an agent changed",
   move: "/move [folder] [--merge|--stop] — move this session to another folder (wrong project?)",
-  plan: "/plan approve|reject [notes] — decide on the orchestrator's proposed plan · /plan show|note <text>|export [--force] — the team's PLAN",
+  plan: "/plan approve|reject [notes] — decide on the orchestrator's proposed plan · /plan show|note <text>|export [--force] — the team's PLAN · /plan <agent> on|off|approve|changes <notes> — an agent's plan mode",
+  permissions: PERMISSIONS_USAGE,
   spec: "/spec <task> — the lead writes SPEC.md + failing acceptance tests first · /spec approve [notes] · /spec changes <notes>",
   recipe: "/recipe <name> <task> — run a proven multi-agent workflow (best-of-3, plan-execute, …)",
   issue: "/issue <n|url> — hand a GitHub issue to the orchestrator",
@@ -109,7 +144,17 @@ export const DAEMON_COMMANDS: Record<string, string> = {
   after: "/after <agent> <command> — run it when that agent next reports",
   selftest:
     "/selftest [agent…] [--real] — check which agent integrations still work, in the background (free; --real runs a small paid task) · the table arrives as a note",
+  mcp: MCP_USAGE,
+  ...CONTEXT_COMMANDS,
+  hooks: "/hooks — list the active user hooks ([[hooks]] in config) with source and last result",
+  btw: "/btw [@agent] <question> — ask the lead's (or an agent's) context on the side: it keeps working and never sees it",
   "ask-all": "/ask-all [--fresh n] [--agents a,b] [--adapters x,y] <question> — ask agents the same read-only question, answers side by side",
+  memory: "/memory — the instruction files agents read here · /memory add <text> appends to AGENTS.md · /memory edit opens it in $EDITOR",
+  doctor: "/doctor — check terminal, agents, sign-ins and config",
+  init: "/init — set this project up (AGENTS.md, .baton/config.toml); never overwrites",
+  login: "/login [agent] — sign in to an agent with its own login (the app steps aside for it)",
+  style: "/style [<name> [agent|all]|off [agent|all]|list] — output style: concise, explanatory, review-only or your own [styles.<name>]",
+  commands: "/commands — your custom slash commands (.baton/commands/*.md, ~/.config/baton/commands, .claude/commands)",
   approve: "/approve [all] — approve the oldest (or all) pending requests",
   deny: "/deny [all] — deny the oldest (or all) pending requests",
 }
@@ -133,25 +178,48 @@ export async function handleInput(
   } = {},
 ): Promise<InputResult> {
   const text = raw.trim()
+  // while /new switches runs nothing may start a lead in the old one; stopping things stays possible (!interrupt, /kill)
+  if (isStartingNewChat(rt) && (opts.plain || !/^(!(?!!)|\/kill(\s|$))/.test(text))) throw new Error("starting a new chat — try again in a moment")
   const mode = opts.delivery === "steer" || opts.delivery === "queue" ? opts.delivery : undefined
   if (!text) return { routedTo: [] }
   if (opts.plain) {
     const orch = await rt.ensureOrchestrator()
-    return { routedTo: [orch.info.name], inputIds: [await rt.userInput(orch.info.agentId, text, { who: opts.who, mode })] }
+    const img = collectImages(text, rt.projectRoot, agentNames(rt))
+    const attach = inlineFileMentions(img.text, rt.projectRoot, agentNames(rt))
+    return { routedTo: [orch.info.name], inputIds: [await rt.userInput(orch.info.agentId, img.text, { who: opts.who, mode, attach, images: img.images })] }
   }
 
   if (text.startsWith("/")) return await handleCommand(rt, text, opts)
+
+  const pass = parseShellPass(text)
+  if (pass !== undefined) {
+    if (!pass) throw new Error("usage: $ <command> — runs it in the project root (output is shown to you only)")
+    const refusal = shellPassRefusal(rt, opts)
+    if (refusal) throw new Error(refusal)
+    const job = trackShell(rt)
+    try {
+      return { routedTo: [], command: "shell", shell: await runUserShell(rt, pass, { who: opts.who, signal: job.signal, prefix: "$ " }) }
+    } finally {
+      job.done()
+    }
+  }
 
   if (text.startsWith("!!")) {
     const command = text.slice(2).trim()
     if (!command) throw new Error("usage: !!<command> — runs it in the project root")
     if (!opts.shell) throw new Error("!!commands only run from Baton in your terminal")
-    const shell = await runUserShell(rt, command, { who: opts.who })
-    return { routedTo: [], command: "shell", shell }
+    const job = trackShell(rt)
+    try {
+      return { routedTo: [], command: "shell", shell: await runUserShell(rt, command, { who: opts.who, signal: job.signal }) }
+    } finally {
+      job.done()
+    }
   }
 
   if (text.startsWith("!")) {
     const target = text.slice(1).trim() || "all"
+    // `!shell` (ctrl+c on a running `$` command) stops it — unless an agent is really named that
+    if (target === "shell" && !rt.findAgent("shell")) return { routedTo: [], command: `cancelled ${cancelShells(rt)} shell command(s)` }
     const targets = target === "all" ? [...rt.agents.values()].filter((a) => a.busy) : [rt.findAgent(target)].filter(Boolean)
     for (const t of targets) await rt.interrupt(t!.info.agentId)
     return { routedTo: targets.map((t) => t!.info.name), command: "interrupt" }
@@ -163,12 +231,17 @@ export async function handleInput(
   while (true) {
     const m = /^@([\w.:*-]+)[,\s]*/.exec(rest)
     if (!m) break
+    // `@README.md …` from a client that doesn't quote it: a file for the lead, not an agent address
+    const tok = /^@(\S+)/.exec(rest)?.[1] ?? ""
+    if (mentionedPaths(`@${tok}`, agentNames(rt)).length && !rt.resolveRecipients(m[1] as string).length) break
     mentions.push(m[1] as string)
     rest = rest.slice(m[0].length)
   }
   if (mentions.length) {
     if (!rest.trim()) throw new Error("message is empty")
     const targets = new Map<string, { agentId: string; name: string }>()
+    const img = collectImages(rest, rt.projectRoot, agentNames(rt))
+    const attach = inlineFileMentions(img.text, rt.projectRoot, agentNames(rt))
     for (const mention of mentions) {
       const recipients = rt.resolveRecipients(mention === "all" ? "*" : mention)
       if (recipients.length === 0) throw new Error(`no agent matches @${mention}`)
@@ -176,14 +249,18 @@ export async function handleInput(
     }
     // each agent gets it as the user's own input: pending until it reads it (input.* events)
     const inputIds: string[] = []
-    for (const t of targets.values()) inputIds.push(await rt.userInput(t.agentId, rest, { who: opts.who, mode }))
+    for (const t of targets.values()) inputIds.push(await rt.userInput(t.agentId, img.text, { who: opts.who, mode, attach, images: img.images }))
     return { routedTo: [...targets.values()].map((t) => t.name), inputIds }
   }
 
   const orch = await rt.ensureOrchestrator()
-  const inputId = await rt.userInput(orch.info.agentId, text, { who: opts.who, mode })
+  const img = collectImages(text, rt.projectRoot, agentNames(rt))
+  const attach = inlineFileMentions(img.text, rt.projectRoot, agentNames(rt))
+  const inputId = await rt.userInput(orch.info.agentId, img.text, { who: opts.who, mode, attach, images: img.images })
   return { routedTo: [orch.info.name], inputIds: [inputId] }
 }
+
+const agentNames = (rt: Runtime) => [...rt.agents.values()].map((a) => a.info.name)
 
 const selftests = new WeakMap<Runtime, Promise<SelftestReport | undefined>>()
 
@@ -245,7 +322,21 @@ async function handleCommand(rt: Runtime, text: string, opts: { who?: string; or
     const f = FEATURES.find((x) => x.key === key)
     return { routedTo: [], command: cmd, output: `${f?.label ?? key} are off. /features ${key} on turns them on (or /settings → Team features).` }
   }
+  warnCustomCommands(rt)
   switch (cmd) {
+    case "memory":
+      return { routedTo: [], command: cmd, ...runMemoryCommand(rt, args, rest, opts) }
+    case "doctor":
+      return { routedTo: [], command: cmd, output: await runDoctor(rt) }
+    case "init":
+      return { routedTo: [], command: cmd, output: await runInit(rt) }
+    case "login":
+      return { routedTo: [], command: cmd, output: await runLogin(rt, args) }
+    case "style":
+    case "styles":
+      return { command: cmd, ...(cmd === "styles" ? { routedTo: [], output: styleListing(rt) } : runStyleCommand(rt, args)) }
+    case "commands":
+      return { routedTo: [], command: cmd, output: commandsListing(rt) }
     case "features": {
       // /features · /features notes on · /features roles off
       const [key, val] = [args[0]?.toLowerCase(), args[1]?.toLowerCase()]
@@ -269,6 +360,10 @@ async function handleCommand(rt: Runtime, text: string, opts: { who?: string; or
     case "spawn": {
       // /spawn [role] [adapter] [count] [label…] — any part optional: `/spawn tester`, `/spawn codex 3 hunt`,
       // `/spawn tester codex 2 auth tests`; no adapter → the role's, else the default worker
+      // --plan / mode:plan anywhere: it starts in plan mode
+      const planIdx = args.findIndex((x) => /^(--plan|mode[:=]plan)$/i.test(x))
+      const mode = planIdx >= 0 ? ("plan" as const) : undefined
+      if (planIdx >= 0) args.splice(planIdx, 1)
       const roles = rt.roles()
       const known = (x?: string) => !!x && (!!rt.registry.get(x) || !!rt.config.agents[x])
       let role: string | undefined
@@ -278,8 +373,8 @@ async function handleCommand(rt: Runtime, text: string, opts: { who?: string; or
       if (args[0] && /^\d+$/.test(args[0])) count = Math.min(16, Number(args.shift()))
       const label = args.join(" ") || role || undefined
       const names: string[] = []
-      for (let i = 0; i < count; i++) names.push((await rt.spawn({ adapter, label, ...(role ? { role } : {}) })).name)
-      return { routedTo: names, command: cmd, output: `spawned ${names.join(", ")}${role ? ` as ${role}` : ""}` }
+      for (let i = 0; i < count; i++) names.push((await rt.spawn({ adapter, label, ...(role ? { role } : {}), ...(mode ? { mode } : {}) })).name)
+      return { routedTo: names, command: cmd, output: `spawned ${names.join(", ")}${role ? ` as ${role}` : ""}${mode ? " in plan mode" : ""}` }
     }
     case "roles": {
       if (!rt.config.features.roles) return off("roles")
@@ -400,9 +495,22 @@ async function handleCommand(rt: Runtime, text: string, opts: { who?: string; or
       if (recipe) noteRecipe(rt, recipe.name)
       return { routedTo: names, command: "team", output: `team ${team.name}: ${names.join(", ")}${recipe ? ` · recipe ${recipe.name}` : ""}` }
     }
+    case "mcp":
+      // quotes kept: --header "Authorization: Bearer …"
+      return {
+        routedTo: [],
+        command: cmd,
+        output: await mcpCommand(rt.projectRoot, rt.config, splitWords(rest), {
+          onProbed: (text) => rt.emit({ type: "orch.note", data: { level: "info", text: `MCP servers:\n${text}` } }),
+        }),
+      }
+    case "new": {
+      if (args[0] && args[0] !== "force") throw new Error(DAEMON_COMMANDS.new!)
+      return { routedTo: [], command: cmd, output: await startNewChat(rt, args[0] === "force") }
+    }
     case "kill": {
       const targets = args[0] === "all" ? [...rt.agents.values()].filter((a) => !a.info.isOrchestrator && !a.closing) : [byName(args[0])]
-      for (const t of targets) await rt.kill(t.info.agentId)
+      await Promise.all(targets.map((t) => rt.kill(t.info.agentId)))
       return { routedTo: targets.map((t) => t.info.name), command: cmd, output: `killed ${targets.length}` }
     }
     case "handback": {
@@ -464,12 +572,65 @@ async function handleCommand(rt: Runtime, text: string, opts: { who?: string; or
       return { routedTo: [], command: cmd, output: `mode: ${args[0]}` }
     }
     case "model": {
+      // the lead doesn't exist until the first prompt: the choice is kept and the lead starts with it
+      if (args[0] && /^(orchestrator|lead)$/i.test(args[0]) && args[1] && !rt.orchestrator()) {
+        if (!rt.config.orchestrator.enabled) throw new Error("orchestrator is disabled (orchestrator.enabled = false)")
+        rt.emit({ type: "orch.model", data: { model: args[1] } })
+        return { routedTo: [], command: cmd, output: `the orchestrator will start with ${args[1]}` }
+      }
       const a = byName(args[0])
       if (!args[1]) throw new Error("usage: /model <name> <model>")
       if (!a.session?.setModel) throw new Error(`${a.info.name} can't switch models at runtime`)
       await a.session.setModel(args[1])
       rt.emit({ type: "agent.updated", data: { model: args[1] } }, a.info.agentId)
+      // the new model may not take the effort the old one ran at: clear it rather than send a level it refuses
+      const effort = rt.state.agents.get(a.info.agentId)?.effort
+      if (effort && !resolveEffort(effort, await rt.registry.effortsFor(a.info.adapter, args[1])).level) {
+        await a.session.setEffort?.(null).catch(() => {})
+        rt.emit({ type: "agent.updated", data: { effort: "" } }, a.info.agentId)
+        return { routedTo: [a.info.name], command: cmd, output: `${a.info.name}: ${args[1]} doesn't support effort ${effort}; back to its default effort` }
+      }
       return { routedTo: [a.info.name], command: cmd }
+    }
+    case "effort": {
+      if (!args[0]) {
+        const lines = [...rt.agents.values()]
+          .filter((a) => !a.closing)
+          .map((a) => `${a.info.name}: ${a.info.effort ?? "default"}${a.caps.efforts?.length ? ` (${a.caps.efforts.join(" | ")})` : " (no effort setting)"}`)
+        const pending = rt.state.leadEffort ?? rt.config.orchestrator.effort
+        if (!rt.orchestrator()) lines.unshift(`orchestrator (not started): ${pending ?? "default"}`)
+        return { routedTo: [], command: cmd, output: lines.join("\n") || "no agents yet" }
+      }
+      const level = args[1]
+      if (!level) throw new Error("usage: /effort <name|orchestrator> <level>")
+      // the lead doesn't exist until the first prompt: the choice is kept and the lead starts with it
+      if (/^(orchestrator|lead)$/i.test(args[0]) && !rt.orchestrator()) {
+        if (!rt.config.orchestrator.enabled) throw new Error("orchestrator is disabled (orchestrator.enabled = false)")
+        if (/^(default|off|none)$/i.test(level)) {
+          rt.emit({ type: "orch.effort", data: {} })
+          return { routedTo: [], command: cmd, output: "the orchestrator will start with its default effort" }
+        }
+        const ref = rt.config.orchestrator.agent
+        const adapter = rt.registry.get(rt.config.agents[ref]?.adapter ?? ref)
+        const lm = rt.state.leadModel ?? rt.config.orchestrator.model
+        const r = resolveEffort(level, await rt.registry.effortsFor(adapter?.id ?? ref, lm))
+        if (!r.level) throw new Error(`not supported by ${adapter?.displayName ?? ref}: it ${r.problem}`)
+        rt.emit({ type: "orch.effort", data: { effort: r.level } })
+        return { routedTo: [], command: cmd, output: `the orchestrator will start with effort ${r.level}` }
+      }
+      const a = /^(orchestrator|lead)$/i.test(args[0]) ? rt.orchestrator()! : byName(args[0])
+      if (/^(default|off|none)$/i.test(level))
+        throw new Error(`${a.info.name} is running: pick a level (${a.caps.efforts?.join(", ") ?? "none"}); default applies from a new session`)
+      const r = resolveEffort(level, await rt.registry.effortsFor(a.info.adapter, a.info.model))
+      if (!r.level) throw new Error(`not supported by ${a.info.name} (${a.adapter.displayName}): it ${r.problem}`)
+      const when = a.session?.setEffort ? await a.session.setEffort(r.level) : "next-session"
+      rt.emit({ type: "agent.updated", data: { effort: r.level } }, a.info.agentId)
+      const note = {
+        now: "",
+        "next-turn": " — applies from its next turn",
+        "next-session": " — applies from its next session (it can't change while running; /resume or respawn it)",
+      }[when]
+      return { routedTo: [a.info.name], command: cmd, output: `${a.info.name}: effort ${r.level}${note}` }
     }
     case "label": {
       const a = byName(args[0])
@@ -482,7 +643,8 @@ async function handleCommand(rt: Runtime, text: string, opts: { who?: string; or
       return { routedTo: [a.info.name], command: cmd }
     }
     case "agents": {
-      const detected = await rt.registry.detectAll()
+      // asked for explicitly: probe again (a probe that times out keeps the last good answer)
+      const detected = await rt.registry.detectAll(true)
       const lines = detected
         .sort((a, b) => Number(b.installed) - Number(a.installed))
         .map(
@@ -513,8 +675,10 @@ async function handleCommand(rt: Runtime, text: string, opts: { who?: string; or
       return { routedTo: targets.map((t) => t.info.name), command: cmd, output: lines.join("\n") || "no worktrees" }
     }
     case "undo": {
-      const t = args[0] ? byName(args[0]) : undefined
-      const r = await rt.collab.undoMerge(t?.info.agentId)
+      // a worker stopped after its merge can still be named
+      const undoId = args[0] ? (rt.findAgent(args[0])?.info.agentId ?? rt.state.findAgent(args[0])?.agentId) : undefined
+      if (args[0] && !undoId) throw new Error(`no agent "${args[0]}"`)
+      const r = await rt.collab.undoMerge(undoId)
       if (!r.ok) throw new Error(`undo failed: ${r.detail ?? ""}`)
       return {
         routedTo: r.agentName ? [r.agentName] : [],
@@ -572,10 +736,14 @@ async function handleCommand(rt: Runtime, text: string, opts: { who?: string; or
         if (!r.ok) throw new Error(r.error ?? "export failed")
         return { routedTo: [], command: cmd, output: `the PLAN is in ${r.path}` }
       }
+      // /plan <agent> on|off|approve|changes: an agent's own plan mode (planmode.ts)
+      if (verdict && verdict !== "approve" && verdict !== "reject") return { routedTo: [], command: cmd, output: await planCommand(rt, args, opts.who) }
       if (verdict !== "approve" && verdict !== "reject") throw new Error(DAEMON_COMMANDS.plan)
       const ok = rt.collab.decidePlan(verdict === "approve", args.slice(1).join(" ") || undefined)
       return { routedTo: [], command: cmd, output: ok ? `plan ${verdict === "approve" ? "approved" : "rejected"}` : "no plan is waiting for approval" }
     }
+    case "permissions":
+      return { routedTo: [], command: cmd, output: await permissionsCommand(rt, rest, opts.who) }
     case "spec": {
       const verdict = args[0]?.toLowerCase()
       const notes = args.slice(1).join(" ").trim() || undefined
@@ -630,6 +798,9 @@ async function handleCommand(rt: Runtime, text: string, opts: { who?: string; or
         output: `${real ? `${realEstimate(targets.length)}\n` : ""}checking ${targets.join(", ") || "no agents"} in the background${real ? "" : " (no tokens spent)"}: the table arrives as a note`,
       }
     }
+    case "fork":
+    case "revive":
+      return runForkCommand(rt, cmd, rest)
     case "after": {
       const sched = startScheduler(rt)
       if (args[0]?.toLowerCase() === "cancel") {
@@ -642,6 +813,38 @@ async function handleCommand(rt: Runtime, text: string, opts: { who?: string; or
       checkScheduled(rt, command, opts.origin)
       const e = sched.after(agent.replace(/^@/, ""), command, opts.who, opts.origin)
       return { routedTo: [], command: "after", output: `${e.id}: when ${e.agent} reports → ${e.command}` }
+    }
+    case "rewind":
+      return { routedTo: [], command: "rewind", output: await rewindCommand(rt, args) }
+    case "compact":
+    case "clear":
+      return runContextCommand(rt, cmd, args)
+    case "hooks":
+      return { routedTo: [], command: "hooks", output: describeHooks(rt.hooks.list()) }
+    case "btw": {
+      const p = parseBtw(rt, rest)
+      if (!p.question) throw new Error(`usage: ${DAEMON_COMMANDS.btw}`)
+      const b = askBtw(rt, { ...p, ...(opts.who ? { who: opts.who } : {}) })
+      // the web view has no side panel: it waits and shows the answer as the command's output
+      if (opts.origin === "remote") {
+        // held at most a minute: a slower answer is stopped
+        let timer: ReturnType<typeof setTimeout> | undefined
+        const late = new Promise<undefined>((res) => {
+          timer = setTimeout(() => res(undefined), btwLimits.remoteWaitMs)
+        })
+        const r = await Promise.race([b.done, late]).finally(() => clearTimeout(timer))
+        if (!r) {
+          closeBtw(rt, b.threadId)
+          return {
+            routedTo: [],
+            command: "btw",
+            output: `/btw ${b.agent}: still thinking after ${btwLimits.remoteWaitMs / 1000}s, took too long — stopped. Try a narrower question.`,
+          }
+        }
+        return { routedTo: [], command: "btw", output: r.error ? `/btw ${b.agent}: ${r.error}` : `${b.agent} (side answer, only you see it):\n${r.text}` }
+      }
+      // the answer streams to your screen only (btw.* events); nothing is routed to the agent
+      return { routedTo: [], command: "btw", output: `side question to ${b.agent} (${b.path === "fork" ? "its own context" : "a summary of its work"})` }
     }
     case "ask-all":
     case "askall":
@@ -692,8 +895,11 @@ async function handleCommand(rt: Runtime, text: string, opts: { who?: string; or
           : (r.error ?? "could not move")
       return { routedTo: [], command: cmd, output }
     }
-    default:
+    default: {
+      const custom = await runCustomCommand(rt, cmd, rest, { who: opts.who })
+      if (custom) return custom
       throw new Error(`unknown command /${cmd}`)
+    }
   }
 }
 
@@ -724,3 +930,6 @@ export function autonomySummary(r: { mode: string; live: string[]; pending: stri
   if (r.pending.length) parts.push(`${r.pending.join(", ")} keep${r.pending.length === 1 ? "s" : ""} its start-up mode until restarted (asks are auto-decided)`)
   return parts.join(" — ")
 }
+
+// /fork and /revive (fork-cmd.ts) join the command list
+Object.assign(DAEMON_COMMANDS, FORK_COMMANDS)

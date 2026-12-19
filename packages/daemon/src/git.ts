@@ -5,7 +5,7 @@
  * when the user has no git identity configured.
  */
 import { copyFileSync, existsSync, mkdtempSync, rmSync, statSync, utimesSync } from "node:fs"
-import { tmpdir } from "node:os"
+import { homedir, tmpdir } from "node:os"
 import { join } from "node:path"
 import { IS_WINDOWS, killProcessTree } from "@batonsh/protocol"
 
@@ -150,7 +150,68 @@ export async function headCommit(cwd: string): Promise<string | undefined> {
  * must not count as "changed after the review".
  */
 export const CACHE_DIRS = ["node_modules", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", ".turbo", ".parcel-cache", ".gradle", ".venv"]
-const CACHE_PATHSPECS = [...CACHE_DIRS.map((d) => `:(exclude,glob)**/${d}/**`), ":(exclude,glob)**/.DS_Store"]
+/**
+ * Baton's own runtime files in the project's .baton/ (relative to it; a trailing / is a folder): the
+ * daemon writes them while agents work (team notes, learned rules, run logs, reports, screenshots…),
+ * so they are never an agent's work. Kept out of every snapshot (worktree bases: not copied into
+ * worktrees), so out of diffs, scope and conflict checks and merges. User-authored, committed parts
+ * of .baton (config.toml, roles, skills, playbooks) are not listed: an agent may really edit them.
+ */
+export const BATON_RUNTIME = [
+  "notes.md",
+  "learned.json",
+  "ui.json",
+  "state.db*",
+  "run/",
+  "worktrees/",
+  "full/",
+  "reports/",
+  "screens/",
+  "shots/",
+  "attachments/",
+  "exports/",
+  "transcripts/",
+]
+const RUNTIME_GLOBS = BATON_RUNTIME.map((p) => (p.endsWith("/") ? `.baton/${p}**` : `.baton/${p}`))
+const RUNTIME_PATHSPECS = RUNTIME_GLOBS.map((g) => `:(glob)${g}`)
+/** Pathspecs leaving Baton's runtime files out of a `git add` (relative to the project root). */
+export const RUNTIME_EXCLUDES = RUNTIME_GLOBS.map((g) => `:(exclude,glob)${g}`)
+// "full/" → any path under it; "state.db*" → that name with any suffix; else exactly that file
+const runtimeAlt = BATON_RUNTIME.map((p) => (p.endsWith("/") ? esc(p) : `${esc(p).replace("\\*", "[^/]*")}$`))
+const RUNTIME_RE = new RegExp(`^\\.baton/(?:${runtimeAlt.join("|")})`)
+function esc(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+}
+
+/** Is `path` (relative to the project) one of Baton's runtime files (see BATON_RUNTIME)? */
+export function isBatonRuntime(path: string): boolean {
+  return RUNTIME_RE.test(path.replace(/\\/g, "/"))
+}
+
+const CACHE_EXCLUDES = [...CACHE_DIRS.map((d) => `:(exclude,glob)**/${d}/**`), ":(exclude,glob)**/.DS_Store"]
+const CACHE_PATHSPECS = [...CACHE_EXCLUDES, ...RUNTIME_EXCLUDES]
+
+/**
+ * RUNTIME_EXCLUDES that `git add` accepts in `cwd`. git refuses an exclude pathspec ("paths are
+ * ignored by one of your .gitignore files", exit 1) when the part of it before any wildcard exists
+ * and is ignored (itself or a folder above it) — and a project's .gitignore usually lists
+ * .baton/run/ and .baton/state.db*. Those are left out: an ignored path is not added anyway, unless
+ * it is tracked (snapshotTree puts such entries back).
+ */
+export async function runtimeExcludes(cwd: string, env?: Record<string, string>): Promise<string[]> {
+  const fixed = (p: string) => `.baton/${p.replace(/[*/]+$/, "")}`
+  if (!existsSync(join(cwd, ".baton"))) return RUNTIME_EXCLUDES
+  const present = BATON_RUNTIME.filter((p) => existsSync(join(cwd, fixed(p))))
+  // --no-index: a tracked path counts too (git add refuses its exclude all the same)
+  const paths = [".baton/", ...present.map((p) => (p.endsWith("/") ? `${fixed(p)}/` : fixed(p)))]
+  const r = await git(cwd, ["check-ignore", "--no-index", "-z", "--stdin"], { input: `${paths.join("\0")}\0`, allowFail: true, ...(env ? { env } : {}) })
+  if (r.code !== 0) return RUNTIME_EXCLUDES // 1: none ignored
+  const ignored = new Set(r.stdout.split("\0").filter(Boolean))
+  if (ignored.has(".baton/")) return [] // the whole folder: every exclude under it is refused, present or not
+  return BATON_RUNTIME.filter((p) => !ignored.has(p.endsWith("/") ? `${fixed(p)}/` : fixed(p))).map(
+    (p) => `:(exclude,glob).baton/${p.endsWith("/") ? `${p}**` : p}`,
+  )
+}
 
 /**
  * `seed` (default on) takes the fast path: start from the repository index's stat data, so only
@@ -158,7 +219,13 @@ const CACHE_PATHSPECS = [...CACHE_DIRS.map((d) => `:(exclude,glob)**/${d}/**`), 
  * mtime restored can fool (ctime is not checked on Windows): pass seed:false where missing content
  * is unacceptable (the snapshot a merge lands), keep the default for live watching.
  */
-export async function snapshotTree(cwd: string, exclude: string[] = [], opts: { seed?: boolean } = {}): Promise<string> {
+/**
+ * Runtime files (BATON_RUNTIME) are never added: their entries stay as the start (HEAD) has them.
+ * `keep`: the commit a worktree's changes are measured against (its base): there they take that
+ * commit's version instead, so they can never show up as a change, or be merged as one — not even
+ * as a deletion when the base has a copy the worktree's HEAD doesn't.
+ */
+export async function snapshotTree(cwd: string, exclude: string[] = [], opts: { seed?: boolean; keep?: string } = {}): Promise<string> {
   const dir = mkdtempSync(join(tmpdir(), "baton-idx-"))
   const env = { GIT_INDEX_FILE: join(dir, "index") }
   try {
@@ -166,11 +233,17 @@ export async function snapshotTree(cwd: string, exclude: string[] = [], opts: { 
     if (head && !(opts.seed !== false && (await seedIndex(cwd, head, env.GIT_INDEX_FILE)))) await git(cwd, ["read-tree", head], { env })
     // symlinked dependency dirs are files to git (".gitignore: node_modules/" won't match) — exclude them
     // explicitly, but only where they aren't ignored already (git rejects pathspecs for ignored paths)
-    const needed: string[] = []
-    for (const e of exclude) if ((await git(cwd, ["check-ignore", "-q", e], { allowFail: true })).code !== 0) needed.push(e)
+    const needed = await notIgnored(cwd, exclude)
     const nested = (await untrackedRepos(cwd, env)).map((p) => `:(exclude,literal)${p}`)
     // reads (hashes) every changed file: a big tree may legitimately take longer than one git call usually does
-    await git(cwd, ["add", "-A", "--", ".", ...needed.map((e) => `:(exclude)${e}`), ...nested, ...CACHE_PATHSPECS], { env, timeoutMs: 600_000 })
+    const runtime = await runtimeExcludes(cwd, env)
+    await git(cwd, ["add", "-A", "--", ".", ...needed.map((e) => `:(exclude)${e}`), ...nested, ...CACHE_EXCLUDES, ...runtime], { env, timeoutMs: 600_000 })
+    // an exclude git would not take: a tracked runtime file under it was added, so put HEAD's entry back
+    if (head && runtime.length < RUNTIME_EXCLUDES.length) await git(cwd, ["reset", "-q", head, "--", ...RUNTIME_PATHSPECS], { env })
+    if (opts.keep && opts.keep !== head && (await runtimeEntries(cwd, opts.keep)) !== (head ? await runtimeEntries(cwd, head) : "")) {
+      // the base's runtime files, not HEAD's (removed where the base has none)
+      await git(cwd, ["reset", "-q", opts.keep, "--", ...RUNTIME_PATHSPECS], { env })
+    }
     return (await git(cwd, ["write-tree"], { env })).stdout.trim()
   } finally {
     rmSync(dir, { recursive: true, force: true })
@@ -188,29 +261,126 @@ export async function snapshotTree(cwd: string, exclude: string[] = [], opts: { 
  * The copy keeps the original's mtime, so git's racy-entry detection decides exactly as it would on
  * the original (racily clean entries are smudged, i.e. re-read, when the copy is rewritten).
  */
+/** A commit's runtime-file entries (mode, id, path), by repository and commit: commits never change. */
+const runtimeCache = new Map<string, string>()
+
+async function runtimeEntries(cwd: string, commit: string): Promise<string> {
+  const k = `${cwd}\0${commit}`
+  let v = runtimeCache.get(k)
+  if (v === undefined) {
+    const r = await git(cwd, ["ls-tree", "-r", "-z", commit, "--", ".baton"], { allowFail: true })
+    v = r.stdout
+      .split("\0")
+      .filter((e) => {
+        const tab = e.indexOf("\t")
+        return tab > 0 && isBatonRuntime(e.slice(tab + 1))
+      })
+      .join("\0")
+    if (runtimeCache.size > 500) runtimeCache.clear()
+    runtimeCache.set(k, v)
+  }
+  return v
+}
+
 /** Repositories (by cwd) where the seeded reset failed or timed out: they always take the plain path. */
 const seedBroken = new Set<string>()
 const SEED_RESET_TIMEOUT_MS = 15_000
 
+/**
+ * What seedIndex probes per repository (by cwd), kept between snapshots: each probe is a git call,
+ * and a busy worktree is snapshotted every few seconds. Invalidation:
+ * - the index path: never changes for a repository;
+ * - the config verdict (autocrlf, splitIndex): when the repository's, the worktree's or the user's
+ *   config file changes (mtime / size), and at least every PROBE_TTL_MS (system config, includes);
+ * - the assume-unchanged / skip-worktree check: when the index file changes (mtime / ctime / size).
+ */
+interface SeedProbe {
+  index: string
+  configFiles: string[]
+  configStamp: string
+  configOk: boolean
+  configAt: number
+  indexStamp?: string
+  tagsOk?: boolean
+}
+const seedProbes = new Map<string, SeedProbe>()
+export const PROBE_TTL_MS = 60_000
+
+function stamp(files: string[]): string {
+  return files
+    .map((f) => {
+      try {
+        const st = statSync(f)
+        return `${st.mtimeMs}:${st.ctimeMs}:${st.size}`
+      } catch {
+        return "-"
+      }
+    })
+    .join("|")
+}
+
+/** Probe cache entries (tests). */
+export function forgetSeedProbes(): void {
+  seedProbes.clear()
+}
+
+async function configAllowsSeed(cwd: string): Promise<boolean> {
+  const origins = await git(cwd, ["config", "--show-origin", "-z", "--get-all", "core.autocrlf"], { allowFail: true })
+  // "origin\0value\0" per setting, last one wins; ours (`-c core.autocrlf=false`) is the "command line:" one
+  const parts = origins.stdout.split("\0")
+  let autocrlf: string | undefined
+  for (let i = 0; i + 1 < parts.length; i += 2) if (!parts[i]?.startsWith("command line:")) autocrlf = parts[i + 1]?.trim().toLowerCase()
+  if (autocrlf !== undefined && !["false", "no", "off", "0"].includes(autocrlf)) return false
+  return (await git(cwd, ["config", "--type=bool", "core.splitIndex"], { allowFail: true })).stdout.trim() !== "true"
+}
+
+async function seedProbe(cwd: string): Promise<SeedProbe | undefined> {
+  let p = seedProbes.get(cwd)
+  if (!p) {
+    const [index, common, gitDir] = (await git(cwd, ["rev-parse", "--path-format=absolute", "--git-path", "index", "--git-common-dir", "--git-dir"])).stdout
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+    if (!index || !common || !gitDir) return undefined
+    const xdg = process.env.XDG_CONFIG_HOME || join(homedir(), ".config")
+    const configFiles = [
+      join(common, "config"),
+      join(gitDir, "config.worktree"),
+      process.env.GIT_CONFIG_GLOBAL || join(homedir(), ".gitconfig"),
+      join(xdg, "git", "config"),
+    ]
+    p = { index, configFiles, configStamp: "", configOk: false, configAt: Number.NEGATIVE_INFINITY }
+    seedProbes.set(cwd, p)
+  }
+  const now = Date.now()
+  const cs = stamp(p.configFiles)
+  if (cs !== p.configStamp || now - p.configAt > PROBE_TTL_MS) {
+    p.configOk = await configAllowsSeed(cwd)
+    p.configStamp = cs
+    p.configAt = now
+  }
+  return p
+}
+
 export async function seedIndex(cwd: string, head: string, to: string): Promise<boolean> {
   if (seedBroken.has(cwd)) return false
   try {
-    const origins = await git(cwd, ["config", "--show-origin", "-z", "--get-all", "core.autocrlf"], { allowFail: true })
-    // "origin\0value\0" per setting, last one wins; ours (`-c core.autocrlf=false`) is the "command line:" one
-    const parts = origins.stdout.split("\0")
-    let autocrlf: string | undefined
-    for (let i = 0; i + 1 < parts.length; i += 2) if (!parts[i]?.startsWith("command line:")) autocrlf = parts[i + 1]?.trim().toLowerCase()
-    if (autocrlf !== undefined && !["false", "no", "off", "0"].includes(autocrlf)) return false
-    if ((await git(cwd, ["config", "--type=bool", "core.splitIndex"], { allowFail: true })).stdout.trim() === "true") return false
-    const index = (await git(cwd, ["rev-parse", "--path-format=absolute", "--git-path", "index"])).stdout.trim()
-    if (!index || !existsSync(index)) return false
+    const p = await seedProbe(cwd)
+    if (!p?.configOk) return false
+    const index = p.index
+    if (!existsSync(index)) return false
+    // stamped before the copy: an index rewritten meanwhile must not pass for the one checked
+    const is = stamp([index])
     const st = statSync(index)
     copyFileSync(index, to)
     utimesSync(to, st.atime, st.mtime)
     const env = { GIT_INDEX_FILE: to }
-    // `ls-files -v` tags: lowercase = assume-unchanged, S = skip-worktree
-    const tags = (await git(cwd, ["ls-files", "-v", "-z"], { env })).stdout.split("\0")
-    if (tags.some((t) => /^(?:[a-z]|S) /.test(t))) return fail(to)
+    if (p.indexStamp !== is || p.tagsOk === undefined) {
+      // `ls-files -v` tags: lowercase = assume-unchanged, S = skip-worktree
+      const tags = (await git(cwd, ["ls-files", "-v", "-z"], { env })).stdout.split("\0")
+      p.tagsOk = !tags.some((t) => /^(?:[a-z]|S) /.test(t))
+      p.indexStamp = is
+    }
+    if (!p.tagsOk) return fail(to)
     // every path back to head's version (index-only entries go), keeping the stat data of entries that
     // already match. The pathspec form only rewrites the index: HEAD and ORIG_HEAD stay untouched.
     // (`read-tree -m` would refuse any entry that isn't up to date with the working tree.)
@@ -224,6 +394,24 @@ export async function seedIndex(cwd: string, head: string, to: string): Promise<
   } catch {
     return fail(to)
   }
+}
+
+/**
+ * Which of `paths` git does not ignore (one call for all of them). A path git can't check (an
+ * error) counts as not ignored, as a failed `check-ignore -q` did.
+ */
+export async function notIgnored(cwd: string, paths: string[]): Promise<string[]> {
+  if (!paths.length) return []
+  const r = await git(cwd, ["check-ignore", "-z", "--stdin"], { input: `${paths.join("\0")}\0`, allowFail: true })
+  // exit 0: some ignored (listed), 1: none ignored, anything else: an error — one bad path fails the
+  // whole call, so look at each on its own (a path that errors there counts as not ignored)
+  if (r.code !== 0 && r.code !== 1) {
+    const out: string[] = []
+    for (const p of paths) if ((await git(cwd, ["check-ignore", "-q", "--", p], { allowFail: true })).code !== 0) out.push(p)
+    return out
+  }
+  const ignored = new Set(r.stdout.split("\0").filter(Boolean))
+  return paths.filter((p) => !ignored.has(p))
 }
 
 function fail(index: string): false {
@@ -275,13 +463,36 @@ export interface FileStat {
 const NO_INDEX = { GIT_INDEX_FILE: join(tmpdir(), `baton-no-index-${process.pid}-never-written`) }
 
 export async function diffStat(cwd: string, from: string, to: string): Promise<FileStat[]> {
-  const r = await git(cwd, ["diff-tree", "-r", "-z", "--numstat", "--no-renames", "--relative", from, to], { env: NO_INDEX })
-  const out: FileStat[] = []
-  for (const rec of r.stdout.split("\0")) {
+  return (await diffStatBlobs(cwd, from, to)).files
+}
+
+/** diffStat, plus each changed path's object id in `to` (all zeros: deleted) — the same single git call. */
+export async function diffStatBlobs(cwd: string, from: string, to: string): Promise<{ files: FileStat[]; blobs: Map<string, string> }> {
+  const r = await git(cwd, ["diff-tree", "-r", "-z", "--raw", "--numstat", "--no-renames", "--relative", from, to], { env: NO_INDEX })
+  const files: FileStat[] = []
+  const blobs = new Map<string, string>()
+  const recs = r.stdout.split("\0")
+  for (let i = 0; i < recs.length; i++) {
+    const rec = recs[i] as string
+    // raw: ":<old mode> <new mode> <old id> <new id> <status>" then the path as its own record
+    if (rec.startsWith(":")) {
+      const path = recs[++i]
+      if (path !== undefined) blobs.set(path, rec.split(" ")[3] ?? "")
+      continue
+    }
     const m = /^(\S+)\t(\S+)\t([\s\S]+)$/.exec(rec)
     if (!m) continue
-    out.push({ path: m[3] as string, added: m[1] === "-" ? 1 : Number(m[1]), removed: m[2] === "-" ? 1 : Number(m[2]) })
+    files.push({ path: m[3] as string, added: m[1] === "-" ? 1 : Number(m[1]), removed: m[2] === "-" ? 1 : Number(m[2]) })
   }
+  return { files, blobs }
+}
+
+/** Paths that exist in `to` but not in `from` (relative to `cwd`, like diffStat). */
+export async function addedPaths(cwd: string, from: string, to: string): Promise<Set<string>> {
+  const r = await git(cwd, ["diff-tree", "-r", "-z", "--name-status", "--no-renames", "--diff-filter=A", "--relative", from, to], { env: NO_INDEX })
+  const parts = r.stdout.split("\0").filter(Boolean)
+  const out = new Set<string>()
+  for (let i = 0; i + 1 < parts.length; i += 2) out.add(parts[i + 1] as string)
   return out
 }
 

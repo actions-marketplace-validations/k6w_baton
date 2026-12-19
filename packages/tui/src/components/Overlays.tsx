@@ -1,6 +1,16 @@
 /** Modal overlays: command palette, approvals inbox, help. */
 
-import { type AttentionItem, type AttentionKind, attentionItems, guardApprove, mechanicalRule, resolveSelection } from "@batonsh/kernel"
+import {
+  type AlwaysAllowRequest,
+  type AttentionItem,
+  type AttentionKind,
+  alwaysAllowRule,
+  attentionItems,
+  formatRule,
+  guardApprove,
+  mechanicalRule,
+  resolveSelection,
+} from "@batonsh/kernel"
 import type { InputRenderable } from "@opentui/core"
 import { useKeyboard, useRenderer, useTerminalDimensions } from "@opentui/solid"
 import { createEffect, createMemo, createSignal, For, on, onCleanup, Show } from "solid-js"
@@ -15,9 +25,15 @@ import { type PreviewDoc, type PreviewFn, renderPreview } from "../palette-previ
 import { draftAnswer, formKey, isPicked, newForm, type QuestionForm } from "../question-form.ts"
 import { SPEC_KEYS, specCard } from "../spec-card.ts"
 import { EmptyState, Modal, selectRow } from "../ui/Modal.tsx"
+import { maskRef } from "../ui/mask-input.ts"
 import { segs, toStyled } from "../ui/styled.ts"
 import { Txt } from "../ui/Txt.tsx"
 import { keycap } from "../ui/widgets.ts"
+
+/** What the keys do on an approval (A saves a session rule; p one in the project's config). */
+export const APPROVAL_KEYS = "a allow · A always (rule for this session) · p always, for the project · d deny · r deny, saying why · D never · s stop turn"
+/** …and on a plan waiting for approval. */
+export const PLAN_KEYS = "a approve the plan (it starts) · r ask for changes, saying what · d decline · s stop turn"
 
 export interface PaletteItem {
   id: string
@@ -189,6 +205,7 @@ export function CommandPalette(props: { items: PaletteItem[]; onClose: () => voi
       <box height={1} flexDirection="row">
         <Txt wrapMode="none" value={segs({ text: "› ", fg: ui.theme().primary, bold: true })} />
         <input
+          ref={(r: InputRenderable) => maskRef(r, () => ui.theme().textSubtle)}
           flexGrow={1}
           focused
           placeholder="type to search commands, themes, agents…"
@@ -301,6 +318,44 @@ export function Inbox(props: { onClose: () => void; onJump: (item: AttentionItem
     }
     // only close if the inbox is still what's open (the user may have moved on meanwhile)
     if (items().length <= 1 && ui.overlay() === "inbox") props.onClose()
+  }
+  /**
+   * A / p save a rule: one broader than the exact request (the agent's `Bash(git:*)` for one git
+   * command) is confirmed by pressing the same key once more. True when this press only asked.
+   */
+  const [confirming, setConfirming] = createSignal<{ id: string; key: string }>()
+  const askFirst = (requestId: string, key: "A" | "p"): boolean => {
+    const p = ui.run.approvals.get(requestId)
+    const { rule, broader } = p ? alwaysAllowRule(p) : { rule: undefined, broader: false }
+    const c = confirming()
+    if (!rule || !broader || (c?.id === requestId && c.key === key)) {
+      setConfirming(undefined)
+      return false
+    }
+    setConfirming({ id: requestId, key })
+    ui.toast(`${key} again to save "${formatRule(rule).replace(/\s+/g, " ")}" — it allows more than this request`, "warn")
+    return true
+  }
+  /** p: allow it and save a rule in the project's config (.baton/config.toml) so ones like it are allowed. */
+  const allowForProject = async (requestId: string) => {
+    const p = ui.run.approvals.get(requestId)
+    if (!p || !ui.client) return
+    if (p.plan) return ui.toast(PLAN_KEYS, "warn")
+    if (!guardApprove(lastChange, Date.now())) return ui.toast("the list just changed — check the selection and press again", "warn")
+    try {
+      const command = `/permissions allow ${requestId} --project`
+      const r = await ui.client.submit(command)
+      if (r.output) ui.report(command, r.output)
+    } catch (e) {
+      ui.toast(e instanceof Error ? e.message : String(e), "error")
+    }
+    if (items().length <= 1 && ui.overlay() === "inbox") props.onClose()
+  }
+  /** A (always, this session) or p (always, the project's config), once a broader rule is confirmed. */
+  const always = (requestId: string, key: "A" | "p") => {
+    if (askFirst(requestId, key)) return
+    if (key === "A") void respond("allow_always")
+    else void allowForProject(requestId)
   }
   /** Stop that agent's turn and deny the request (it stops instead of trying another way). */
   const stopTurn = async () => {
@@ -582,10 +637,11 @@ export function Inbox(props: { onClose: () => void; onJump: (item: AttentionItem
     else if (k.name === "up" || k.name === "k") move(-1)
     else if (!it) return
     else if (it.kind === "approval" && (ks === "a" || ks === "y")) void respond("allow_once")
-    else if (it.kind === "approval" && ks === "shift+a") void respond("allow_always")
+    else if (it.kind === "approval" && ks === "shift+a" && it.requestId) always(it.requestId, "A")
     else if (it.kind === "approval" && (ks === "d" || ks === "n")) void respond("reject_once")
     else if (it.kind === "approval" && ks === "shift+d") void respond("reject_always")
     else if (it.kind === "approval" && ks === "s") void stopTurn()
+    else if (it.kind === "approval" && ks === "p" && it.requestId) always(it.requestId, "p")
     else if (it.kind === "approval" && ks === "r" && it.requestId) setTyping({ id: it.requestId, kind: "reason", text: "" })
     else if (it.kind === "learn" && it.requestId && ks === "n") void learn(it.requestId, "note")
     else if (it.kind === "learn" && it.requestId && ks === "s") void toSkill(it.requestId)
@@ -594,7 +650,7 @@ export function Inbox(props: { onClose: () => void; onJump: (item: AttentionItem
     else if (it.kind === "learn" && it.requestId && ks === "x") void dismissOffer(it.requestId)
     else if (k.name === "return" || k.name === "enter") {
       // Enter never approves (too easy to press meaning something else): it only opens / jumps
-      if (it.kind === "approval") ui.toast("a allow · A always · d deny · r deny, saying why · D never · s stop turn")
+      if (it.kind === "approval") ui.toast(ui.run.approvals.get(it.requestId!)?.plan ? PLAN_KEYS : APPROVAL_KEYS)
       else if (it.kind === "learn") ui.toast("n team note · s skill · r house rule · e edit the text · x dismiss")
       else {
         props.onClose()
@@ -651,6 +707,24 @@ export function Inbox(props: { onClose: () => void; onJump: (item: AttentionItem
         ]
     }
     const lines: Seg[][] = [[{ text: it.title, fg: t.text, bold: true }]]
+    const planReq = it.kind === "approval" ? ui.run.approvals.get(it.requestId!) : undefined
+    if (planReq?.plan) {
+      // a plan to approve: all of it (as much as fits), then what the keys do
+      const room = Math.max(8, dims().height - 22)
+      const body = (planReq.detail ?? "(no plan text)").split("\n").flatMap((x) => (x.trim() ? wrap(x, 80) : [""]))
+      for (const l of body.slice(0, room)) lines.push([{ text: `  ${l}`, fg: t.text }])
+      if (body.length > room) lines.push([{ text: `  … ${body.length - room} more lines (zoom the agent to read it all)`, fg: t.textMuted }])
+      if (typing()?.id === it.requestId) {
+        lines.push([{ text: "what should change? (sent to the agent; it stays in plan mode)", fg: t.textMuted }])
+        lines.push([
+          { text: "> ", fg: t.accent, bold: true },
+          { text: typing()!.text, fg: t.text },
+          { text: "▌", fg: t.accent },
+        ])
+        lines.push([{ text: "enter send · esc back", fg: t.textSubtle }])
+      } else lines.push([{ text: PLAN_KEYS, fg: t.textSubtle }])
+      return lines
+    }
     if (it.detail) for (const l of wrap(it.detail, 82).slice(0, 5)) lines.push([{ text: l, fg: t.textMuted }])
     if (it.kind === "approval") {
       const p = ui.run.approvals.get(it.requestId!)
@@ -660,6 +734,7 @@ export function Inbox(props: { onClose: () => void; onJump: (item: AttentionItem
         if (p.cwd) lines.push([{ text: `in ${p.cwd}`, fg: t.textMuted }])
       }
       if (p) lines.push([{ text: `options: ${p.options.map((o) => o.name).join(" · ")}`, fg: t.textSubtle }])
+      if (p) lines.push(...alwaysRuleLines(p, confirming()?.id === p.requestId ? confirming()?.key : undefined, t))
       if (typed && typed.id === it.requestId) {
         lines.push([{ text: "why? (the agent is told; Baton may offer to make it a rule)", fg: t.textMuted }])
         lines.push([
@@ -673,7 +748,7 @@ export function Inbox(props: { onClose: () => void; onJump: (item: AttentionItem
     }
     const hint: Partial<Record<AttentionKind, string>> = {
       question: "enter: answer · ctrl+d decline",
-      approval: "a allow · A always · d deny · r deny, saying why · D never · s stop turn",
+      approval: APPROVAL_KEYS,
       spec: SPEC_KEYS,
       plan: "enter: review the plan",
       failed: "enter: open the agent",
@@ -743,6 +818,27 @@ export function Inbox(props: { onClose: () => void; onJump: (item: AttentionItem
 }
 
 type Theme = ReturnType<ReturnType<typeof useUi>["theme"]>
+
+/**
+ * The rule "always allow" (A, p) will save, on the approval card before you press it; a broader one
+ * than the exact request says it asks once more (`confirmKey`: the key pressed once already).
+ */
+export function alwaysRuleLines(p: AlwaysAllowRequest, confirmKey: string | undefined, t: Theme, keys = "A / p"): Seg[][] {
+  const { rule, broader } = alwaysAllowRule(p)
+  const save = keys.includes("/") ? "save" : "saves"
+  if (!rule) return [[{ text: `${keys} ${save} no rule: the request was cut short (a part of it could allow more than you saw)`, fg: t.textMuted }]]
+  const text = formatRule(rule).replace(/\s+/g, " ")
+  const out: Seg[][] = [
+    [
+      { text: `${keys} ${save}: `, fg: t.textMuted },
+      { text, fg: broader ? t.warning : t.text },
+    ],
+  ]
+  if (confirmKey) out.push([{ text: `allows more than this request — press ${confirmKey} again to save it`, fg: t.warning, bold: true }])
+  else if (broader)
+    out.push([{ text: `broader than this request (the agent suggested it): ${keys} ${keys.includes("/") ? "ask" : "asks"} once more`, fg: t.textMuted }])
+  return out
+}
 
 /**
  * A learn card: "Turn this into a rule?", the proposed rule (or the text being edited), where it
@@ -889,6 +985,7 @@ export function HelpOverlay(props: { onClose: () => void }) {
       row("@name text", "talk to one agent directly (@all, @role:x)"),
       row("!name", "interrupt an agent (!all)"),
       row("/command", "/spawn /style /autonomy /merge … (tab completes)"),
+      row("/new", "end this chat and start an empty one (/history keeps the old)"),
     ]
     const conflicts = ui.keymap.conflicts()
     if (conflicts.length) {
@@ -926,50 +1023,25 @@ export function HelpOverlay(props: { onClose: () => void }) {
   )
 }
 
+/**
+ * Short notifications, top right of the screen so the input box and status bar stay clear: one row
+ * each (longer text wraps at 72 columns), a coloured glyph for the level, the text in the normal
+ * colour. Command output never comes here (it goes to the feed: ui.report).
+ */
 export function Toasts(props: { width: number }) {
   const ui = useUi()
   return (
     <Show when={ui.toasts().length > 0}>
-      <box position="absolute" right={1} bottom={1} zIndex={90} flexDirection="column" width={Math.min(60, props.width - 2)}>
+      <box position="absolute" right={1} top={1} zIndex={90} flexDirection="column" alignItems="flex-end">
         <For each={ui.toasts()}>
           {(t) => {
             const th = ui.theme()
+            const ascii = ui.prefs.icons === "ascii"
             const color = t.level === "error" ? th.error : t.level === "warn" ? th.attention : th.focus
-            const icon =
-              ui.prefs.icons === "ascii"
-                ? t.level === "error"
-                  ? "x"
-                  : t.level === "warn"
-                    ? "!"
-                    : "i"
-                : t.level === "error"
-                  ? "✗"
-                  : t.level === "warn"
-                    ? "!"
-                    : "●"
-            const stripe = ui.prefs.icons === "ascii" ? "|" : "▎"
+            const icon = t.level === "error" ? (ascii ? "x" : "✗") : t.level === "warn" ? (ascii ? "!" : "▲") : ascii ? "-" : "●"
+            const w = Math.min(72, Math.max(10, props.width - 4), Bun.stringWidth(t.text) + 5)
             return (
-              <box
-                border={["left"]}
-                borderColor={color}
-                customBorderChars={{
-                  topLeft: stripe,
-                  topRight: " ",
-                  bottomLeft: stripe,
-                  bottomRight: " ",
-                  horizontal: " ",
-                  vertical: stripe,
-                  topT: stripe,
-                  bottomT: stripe,
-                  leftT: stripe,
-                  rightT: " ",
-                  cross: " ",
-                }}
-                backgroundColor={th.backgroundOverlay}
-                paddingLeft={1}
-                paddingRight={1}
-                marginTop={1}
-              >
+              <box backgroundColor={th.backgroundOverlay} paddingLeft={1} paddingRight={1} width={w}>
                 <Txt wrapMode="word" value={segs({ text: `${icon} `, fg: color, bold: true }, { text: t.text, fg: th.text })} />
               </box>
             )

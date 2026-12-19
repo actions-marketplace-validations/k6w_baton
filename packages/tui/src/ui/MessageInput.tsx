@@ -8,9 +8,12 @@
 import type { KeyBinding, KeyEvent, PasteEvent, TextareaRenderable } from "@opentui/core"
 import { createEffect, createSignal } from "solid-js"
 import { useUi } from "../context.ts"
+import { attachClipboardImage } from "../image-attach.ts"
+import { keyString } from "../keymap.ts"
 import { width as sw } from "../lines.ts"
 import { imagePath, type PasteStore, shouldCollapse } from "../paste.ts"
 import { type VimState, vimKey } from "../vim.ts"
+import { maskRef } from "./mask-input.ts"
 
 export const MESSAGE_MAX_ROWS = 8
 
@@ -94,6 +97,7 @@ export function keyChar(key: Pick<KeyEvent, "name" | "sequence" | "ctrl" | "meta
 
 export function MessageInput(props: MessageInputProps) {
   const ui = useUi()
+  const pasteImageKeys = () => ui.keymap.commands.find((c) => c.id === "input.pasteImage")?.keys ?? ["ctrl+v"]
   let ref: TextareaRenderable | undefined
   const [text, setText] = createSignal(props.initialValue ?? "")
   const rows = () => Math.min(props.maxRows ?? MESSAGE_MAX_ROWS, wrappedRows(text(), props.cols))
@@ -126,6 +130,12 @@ export function MessageInput(props: MessageInputProps) {
         return
       }
     }
+    // ctrl+v (input.pasteImage, rebindable): the clipboard's image as a chip (terminals only paste text)
+    if (props.paste && pasteImageKeys().includes(keyString(key))) {
+      key.preventDefault()
+      clipboardImage(true)
+      return
+    }
     // backspace right after a paste chip removes the whole chip
     if (key.name === "backspace" && !key.ctrl && !key.meta && props.paste) {
       const chip = props.paste.chipBefore(ref.plainText, ref.cursorOffset)
@@ -138,9 +148,24 @@ export function MessageInput(props: MessageInputProps) {
     }
   }
 
+  /** `loud`: say so when there's no image (ctrl+v); an empty paste only reports a missing tool. */
+  const clipboardImage = (loud: boolean) => {
+    const store = props.paste
+    if (!store) return
+    void attachClipboardImage(store).then((r) => {
+      if ("label" in r) ref?.insertText(r.label)
+      else if (loud || !r.empty) ui.toast(r.error, "warn")
+    })
+  }
+
   const onPaste = (event: PasteEvent) => {
     const store = props.paste
     if (!store || !ref) return
+    // cmd+v with an image copied: most terminals paste nothing at all — fetch the image instead
+    if (!event.bytes.byteLength && !event.metadata?.mimeType) {
+      clipboardImage(false)
+      return
+    }
     const mime = event.metadata?.mimeType ?? ""
     let label: string | undefined
     if (mime.startsWith("image/")) label = store.addImageBytes(event.bytes, mime)?.label
@@ -166,6 +191,8 @@ export function MessageInput(props: MessageInputProps) {
     <textarea
       ref={(r: TextareaRenderable) => {
         ref = r
+        // streamer mode: a key typed or pasted here is painted over (the value stays what you typed)
+        maskRef(r, () => ui.theme().textSubtle)
         props.ref?.(r)
       }}
       height={rows()}

@@ -12,8 +12,9 @@ import {
   cleanTitle,
   configDir,
   EventStore,
-  gitInfo,
+  gitBranch,
   HOUSE_STYLE,
+  type LoadConfigOptions,
   loadRoles,
   loadSkills,
   nextTier,
@@ -39,41 +40,53 @@ import {
   type BusKind,
   type Delivery,
   deferred,
+  type EffortLevel,
   endProcess,
+  imageFallbackText,
+  imageMeta,
   JobObject,
+  killProcessTree,
   newId,
   type PermissionOption,
+  ProcessSampler,
   type ProcRow,
+  type PromptImage,
+  type PromptInput,
   readListeningPorts,
-  readProcessDetails,
-  readProcessTable,
-  runCapture,
+  resolveEffort,
   type SessionConfig,
   type SpawnParams,
-  shellCommand,
   type ToolContent,
   type ToolKind,
   terminateProcess,
 } from "@batonsh/protocol"
+import { editedImages, imagePrompt } from "./attachments.ts"
 import { BackgroundJobs, NUDGE, pendingWork } from "./background.ts"
 import { Checkpoints } from "./checkpoints.ts"
+import { CheckQueue, type CheckResult, type CheckState, inconclusive } from "./checks.ts"
 import { Collaboration } from "./collab.ts"
 import { extraBool } from "./extra-config.ts"
+import { inlineFileMentions } from "./file-mentions.ts"
 import { watchForecast } from "./forecast-watch.ts"
 import { clipWithPointer, readStoredMessage, readStoredResult, resultIds, saveMessage, saveResult } from "./full-text.ts"
 import { checkEvidence, claimsPassed, doneMeansBlock, needsEvidence } from "./gates.ts"
+import { type HookAgent, HookRunner, toolNameOf } from "./hooks.ts"
 import { Learning } from "./learn.ts"
 import { type LeftoverDeps, LeftoverManager } from "./leftovers.ts"
+import { userMcpServers } from "./mcp-servers.ts"
 import { SharedPlan } from "./plan-doc.ts"
+import { onPermissionAnswered, onPlanEvent, planAtSpawn, planCap, planKind, planPrompt, planResultText, registerPlan, resolveOwnPlan } from "./planmode.ts"
 import { identityBlock, loadPlaybook } from "./playbooks.ts"
 import { type Autonomy, PolicyEngine, pickOption } from "./policy.ts"
 import { AdapterRegistry } from "./registry.ts"
 import { readReport, reportLines, type StoredReport } from "./reports.ts"
 import { ResourceMonitor } from "./resources.ts"
 import { ReviewLoops } from "./review-loop.ts"
+import { rewindBeforeTurn } from "./rewind.ts"
 import { houseRulesBlock, type Rules, rulesActive, staticRulesActive, staticViolations, withProtected } from "./rules.ts"
 import { ScreenManager } from "./screen/manager.ts"
 import { SPEC_FIRST_BLOCK, SpecFlow, specWorkerBlock } from "./spec.ts"
+import { prepareStyle } from "./styles.ts"
 import { noticeStaleHolds } from "./takeover.ts"
 
 /** A worker whose model Baton chose (cost-aware routing): enough to retry it one tier up. */
@@ -130,6 +143,8 @@ export interface AgentRuntime {
   finishing?: boolean
   /** Failed acceptance checks in a row (the worker gets two more tries). */
   acceptanceTries?: number
+  /** Its acceptance check came back inconclusive (machine overloaded) and Baton is re-running it once. */
+  acceptanceRetried?: boolean
   /** Baton chose its model (cost-aware routing): the tier, and how to start a retry one tier up. */
   routed?: RoutedSpawn
   /** Its result must list screenshots that exist (frontend / visual-qa role, or a task with evidence: "screenshots"). */
@@ -155,8 +170,14 @@ export interface AgentRuntime {
   flushTimer?: ReturnType<typeof setTimeout>
   /** Approval the agent would have without a run-wide autonomy override. */
   baseApproval: ApprovalMode
-  /** agent.exited side effects (results, tasks, workspace) — started once, awaited by kill(). */
+  /** agent.exited side effects (results, tasks) — started once, awaited by kill(). */
   exitHandled?: Promise<void>
+  /** Its workspace removed and leftovers swept (runs in the background after the exit). */
+  cleanedUp?: Promise<void>
+  /** Its session closed (or its process tree force-ended): kill() doesn't wait for it, close() does. */
+  sessionClosed?: Promise<void>
+  /** An adapter start (spawn or wake) is under way: settles once its session is either kept or being closed. */
+  startSettled?: Promise<void>
   /** Running commands' latest output: shown live (throttled), stored once with the result. */
   liveOutput: Map<string, { content: ToolContent; dirty: boolean; timer?: ReturnType<typeof setTimeout> }>
   /** What the session was started with (a sleeping agent wakes with it plus its resume id). */
@@ -289,6 +310,10 @@ export interface UserInput {
   text: string
   mode: "steer" | "queue"
   author?: string
+  /** Appended to what the agent receives (inlined @file mentions), not to what the user sees. */
+  attach?: string
+  /** Attached images (attachments.ts). */
+  images?: PromptImage[]
   /** Given to the adapter (a steer, or a prompt in flight): no longer cancellable. */
   handed: boolean
   /** A steer the agent has passed a step boundary since (all tools done): it reads it with its next step. */
@@ -316,6 +341,8 @@ export interface RuntimeOptions {
   projectRoot: string
   config: BatonConfig
   storePath?: string
+  /** Where agent detection results persist between daemon starts (the daemon passes it; tests don't). */
+  detectCachePath?: string
   /** Continue an existing run instead of creating a new one. */
   continueRunId?: string
   /** Base URL of the MCP server (set by the daemon once it's listening). */
@@ -327,6 +354,8 @@ export interface RuntimeOptions {
   readProcessTable?: () => Promise<ProcRow[]>
   /** Leftover-program tracking overrides (tests inject process lists, a fake job, a fake end). */
   leftovers?: Partial<LeftoverDeps>
+  /** How `config` was loaded (its overrides …): re-reading a config file (rules) loads it the same way. */
+  configLoad?: LoadConfigOptions
 }
 
 const GIB = 1024 ** 3
@@ -355,16 +384,44 @@ export function isAck(body: string): boolean {
   return t.length <= 160 && !t.includes("?") && ACK.test(t)
 }
 
+/** agent.exited reason for agents of a daemon that died, recorded when its run continues. */
+export const DAEMON_RESTARTED = "daemon restarted"
+
+/** What spawn() takes: the public SpawnParams plus the daemon's own (resume, orchestrator, routing). */
+export type SpawnArgs = SpawnParams & {
+  isOrchestrator?: boolean
+  /** Native session id to resume (history → resume). */
+  resumeId?: string
+  /** Re-attach an existing worktree instead of creating one. */
+  adoptWorkspace?: { path: string; branch?: string; base?: string }
+  /** It continues this agent (resume): if its session starts fresh, the first prompt carries its checkpoint brief. */
+  restore?: { runId: string; agentId: string }
+  /** Baton routed it (no model / tier asked for): recorded for escalation and learning. */
+  routed?: RoutedSpawn
+  /** `/fork`: its worktree starts from this agent's current one. */
+  seedFrom?: string
+}
+
 export class Runtime {
   readonly store: EventStore
   readonly state = new RunState()
-  readonly registry = new AdapterRegistry()
+  readonly registry: AdapterRegistry
+  /** The background detect after startup. */
+  private warmTimer?: ReturnType<typeof setTimeout>
   readonly agents = new Map<string, AgentRuntime>()
   readonly policy: PolicyEngine
+  /** User hooks (`[[hooks]]` in config). */
+  readonly hooks: HookRunner
   runId: string
   config: BatonConfig
   mcpBaseUrl: string | undefined
   private counters = new Map<string, number>()
+  /** Names handed out to spawns that haven't registered their agent yet (lowercase). */
+  private pendingNames = new Set<string>()
+  /** Acceptance checks, house-rule checks and merge verifies: one queue, resources.max_checks at a time. */
+  readonly checks = new CheckQueue(() => this.config.resources.max_checks ?? 1)
+  /** How long kill() lets a session close gracefully before its process tree is force-ended. */
+  killGraceMs = 2000
   /** "a|b" (sorted agent ids) → timestamps of chat between two workers. */
   private pairChat = new Map<string, number[]>()
   private heartbeatTimer?: ReturnType<typeof setInterval>
@@ -378,6 +435,8 @@ export class Runtime {
   autonomy: Autonomy = "normal"
   private closed = false
   readonly projectRoot: string
+  /** How the config was loaded (see RuntimeOptions.configLoad). */
+  readonly configLoad: LoadConfigOptions
   readonly collab: Collaboration
   /** Learning from the user's corrections ("turn this into a rule?"). */
   readonly learning: Learning
@@ -399,14 +458,20 @@ export class Runtime {
   readonly checkpoints: Checkpoints
   /** Spec-first: the spec the lead proposes, the red run, the approval, its protected tests. */
   readonly spec: SpecFlow
+  /** The cached process listing (memory view, leftover sweep, /ps). */
+  readonly procs: ProcessSampler
   /** The team's PLAN doc (plan_read / plan_edit / plan_note, the Plan pane). */
   readonly planDoc: SharedPlan
 
   constructor(opts: RuntimeOptions) {
+    this.registry = new AdapterRegistry(opts.detectCachePath ? { cachePath: opts.detectCachePath } : {})
     this.freemem = opts.freemem ?? availableMemory
     this.totalmem = opts.totalmem ?? osTotalmem
+    // one cached process listing for the memory view and the leftover sweep (an OS call each)
+    const procs = new ProcessSampler()
+    this.procs = procs
     this.leftovers = new LeftoverManager({
-      readDetails: () => readProcessDetails(),
+      readDetails: (o) => procs.details(o),
       readPorts: () => readListeningPorts(),
       end: (pid) => endProcess(pid, { terminate: terminateProcess }),
       mode: () => this.config.resources.leftovers,
@@ -433,7 +498,7 @@ export class Runtime {
           }),
       leftovers: (rows) => this.leftovers.list(rows),
       onSample: (rows) => this.leftovers.prune(rows),
-      readTable: opts.readProcessTable ?? (() => readProcessTable()),
+      readTable: opts.readProcessTable ?? (() => procs.processTable()),
       free: () => this.freemem(),
       total: () => this.totalmem(),
       minFreeGib: () => this.config.resources.min_free_gib,
@@ -441,20 +506,32 @@ export class Runtime {
       note: (text) => this.emit({ type: "orch.note", data: { level: "warn", text } }, this.orchestrator()?.info.agentId),
     })
     this.projectRoot = opts.projectRoot
+    this.configLoad = opts.configLoad ?? { projectRoot: opts.projectRoot }
     this.config = opts.config
     this.mcpBaseUrl = opts.mcpBaseUrl
     this.store = new EventStore(opts.storePath ?? ":memory:")
     this.policy = new PolicyEngine(opts.config.policy.preset, opts.config.policy.rules)
+    this.hooks = new HookRunner({
+      projectRoot: opts.projectRoot,
+      runId: () => this.runId,
+      note: (agentId, level, text) => this.emit({ type: "orch.note", data: { level, text } }, agentId ?? this.orchestrator()?.info.agentId),
+    })
     this.runId = opts.continueRunId ?? this.store.createRun(opts.projectRoot)
     this.collab = new Collaboration(this)
+    // merge verifies wait their turn with the acceptance checks (one test suite at a time)
+    this.collab.workspaces.verifyRunner = async (cmd, cwd, timeoutMs) => {
+      const r = await this.checks.run({ cmd, cwd, timeoutMs })
+      const note = r.timedOut ? `\n(timed out after ${Math.round(timeoutMs / 1000)}s)` : ""
+      return { code: r.timedOut ? -1 : (r.code ?? -1), output: `${r.output}${note}` }
+    }
     this.reviewLoops = new ReviewLoops(this)
     this.checkpoints = new Checkpoints(this)
     this.spec = new SpecFlow(this)
     this.planDoc = new SharedPlan(this)
-    const git = gitInfo(opts.projectRoot)
     this.state.projectRoot = opts.projectRoot
     this.state.projectName = opts.config.project.name ?? projectName(opts.projectRoot)
-    this.state.branch = git.branch
+    // read from .git/HEAD: five git processes here held up every daemon start
+    this.state.branch = gitBranch(opts.projectRoot)
     this.store.subscribe((e) => this.state.apply(e))
     this.learning = new Learning(this)
     this.store.subscribe((e) => this.learning.observe(e))
@@ -463,6 +540,10 @@ export class Runtime {
       // replay existing events to restore state
       for (const e of this.store.query({ runId: this.runId })) this.state.apply(e)
       this.emit({ type: "run.resumed", data: { cwd: opts.projectRoot } })
+      // agents the replay brought back that never exited belonged to a daemon that died: none of
+      // them runs now (resuming the run starts them again, as new agents), so their cards go
+      for (const [id, a] of [...this.state.agents])
+        if (a.status !== "exited") this.emit({ type: "agent.exited", data: { code: null, reason: DAEMON_RESTARTED } }, id)
     } else {
       this.emit({ type: "run.started", data: { cwd: opts.projectRoot, mode: opts.config.orchestrator.mode } })
     }
@@ -487,8 +568,10 @@ export class Runtime {
 
   async init(): Promise<void> {
     await this.registry.loadBuiltins()
-    // warm the detect cache in the background (welcome screen, /agents, spawn defaults)
-    void this.registry.detectAll().catch(() => {})
+    // warm the detect cache in the background (welcome screen, /agents, spawn defaults) — after
+    // startup: cached adapters cost nothing, the others spawn their CLIs
+    this.warmTimer = setTimeout(() => void this.registry.detectAll().catch(() => {}), 1500)
+    this.warmTimer.unref?.()
     for (const err of this.registry.loadErrors) this.emit({ type: "log", data: { level: "warn", message: `adapter load: ${err}` } })
   }
 
@@ -500,6 +583,8 @@ export class Runtime {
 
   private allocateName(adapter: string, requested?: string, self?: AgentRuntime): string {
     const taken = new Set([...this.agents.values()].filter((a) => !a.closing && a !== self).map((a) => a.info.name.toLowerCase()))
+    // spawns still starting (awaiting detect) hold theirs: two at once must not both get "claude-1"
+    for (const n of this.pendingNames) taken.add(n)
     // reserved addresses on the bus
     for (const r of ["orchestrator", "lead", "user", "baton", "all"]) taken.add(r)
     if (requested) {
@@ -568,19 +653,16 @@ export class Runtime {
     return { adapterId: ref }
   }
 
-  async spawn(
-    params: SpawnParams & {
-      isOrchestrator?: boolean
-      /** Native session id to resume (history → resume). */
-      resumeId?: string
-      /** Re-attach an existing worktree instead of creating one. */
-      adoptWorkspace?: { path: string; branch?: string; base?: string }
-      /** It continues this agent (resume): if its session starts fresh, the first prompt carries its checkpoint brief. */
-      restore?: { runId: string; agentId: string }
-      /** Baton routed it (no model / tier asked for): recorded for escalation and learning. */
-      routed?: RoutedSpawn
-    },
-  ): Promise<AgentInfo> {
+  async spawn(params: SpawnArgs): Promise<AgentInfo> {
+    const reserved: string[] = []
+    try {
+      return await this.spawnAgent(params, reserved)
+    } finally {
+      for (const n of reserved) this.pendingNames.delete(n)
+    }
+  }
+
+  private async spawnAgent(params: SpawnArgs, reserved: string[]): Promise<AgentInfo> {
     // a role supplies defaults (adapter, model, tier, access, acceptance, skills); explicit params win
     const role = params.role && !params.isOrchestrator ? this.roles().get(params.role.toLowerCase()) : undefined
     const adapterRef = params.adapter || role?.adapter || this.config.defaults.worker
@@ -614,6 +696,10 @@ export class Runtime {
 
     const agentId = newId("ag")
     const name = params.isOrchestrator ? "orchestrator" : this.allocateName(adapterId, params.name ?? (profile ? adapterRef : undefined))
+    if (!params.isOrchestrator) {
+      this.pendingNames.add(name.toLowerCase())
+      reserved.push(name.toLowerCase())
+    }
     let detected = await this.registry.detect(adapterId)
     // fail fast and clearly instead of starting a session that dies with "Not logged in" (a profile
     // with its own env / provider brings its own credentials)
@@ -635,13 +721,20 @@ export class Runtime {
       )
     const access = params.access ?? role?.access ?? "write"
     const baseApproval = params.approval ?? profile?.approval ?? (params.isOrchestrator ? this.config.orchestrator.approval : this.config.defaults.approval)
-    const approval = capApproval(effectiveApproval(baseApproval, this.autonomy), access)
+    // plan mode: refused here when the adapter can't be held read-only
+    const plan = planAtSpawn(this, params, adapter, adapter.capabilities(detected))
+    const approval = plan === "policy" ? "ask" : capApproval(effectiveApproval(baseApproval, this.autonomy), access)
     const tier = params.tier ?? role?.tier
     const tierModel = tier ? this.config.routing[adapterId]?.[tier] : undefined
     // defaults.model belongs to the default worker's agent: other agents keep their own default
     const workerModel = !params.isOrchestrator && adapterRef === this.config.defaults.worker ? this.config.defaults.model : undefined
     const model =
       params.model ?? role?.model ?? profile?.model ?? tierModel ?? (params.isOrchestrator ? this.config.orchestrator.model : workerModel || undefined)
+    // reasoning effort: explicit > role > profile > the orchestrator / default-worker setting; only for agents that have it
+    const workerEffort = !params.isOrchestrator && adapterRef === this.config.defaults.worker ? this.config.defaults.effort : undefined
+    const wantedEffort =
+      params.effort ?? role?.effort ?? profile?.effort ?? (params.isOrchestrator ? this.config.orchestrator.effort : workerEffort) ?? undefined
+    const { level: effort, problem: effortProblem } = resolveEffort(wantedEffort, wantedEffort ? await this.registry.effortsFor(adapterId, model) : undefined)
     // skills: the role's plus any asked for; unknown names are reported, not fatal
     const catalog = this.skills()
     // the house style the user taught the team (learned from corrections) comes with every worker
@@ -669,6 +762,7 @@ export class Runtime {
       adapter: adapterId,
       role: params.role ?? profile?.role,
       model,
+      ...(effort ? { effort } : {}),
       cwd: params.cwd ?? this.projectRoot,
       version: detected?.version,
       approval,
@@ -678,6 +772,7 @@ export class Runtime {
       ...(skills.length ? { skills } : {}),
       ...(access === "read-only" ? { access } : {}),
       ...(acceptance ? { acceptance } : {}),
+      ...(plan ? { mode: "plan" as const, ...(plan === "policy" ? { planApproval: baseApproval } : {}) } : {}),
     }
     const rt: AgentRuntime = {
       info,
@@ -710,6 +805,7 @@ export class Runtime {
     this.agents.set(agentId, rt)
     this.reviewLoops.setWanted(agentId, params.review)
     this.policy.setAccess(agentId, access)
+    registerPlan(this, agentId, plan)
     this.emit({ type: "agent.spawned", data: info }, agentId)
     if (params.routed)
       this.emit(
@@ -724,6 +820,11 @@ export class Runtime {
             why: params.routed.why,
           },
         },
+        agentId,
+      )
+    if (effortProblem)
+      this.emit(
+        { type: "log", data: { level: "warn", message: `[${name}] effort ${wantedEffort}: ${adapter.displayName} ${effortProblem}; started without it` } },
         agentId,
       )
     if (missingSkills.length)
@@ -758,6 +859,37 @@ export class Runtime {
       .filter(Boolean)
       .join("\n")
 
+    try {
+      return await this.startAgent(rt, params, { adapter, profile, model, approval, systemPrompt })
+    } catch (e) {
+      // whatever failed after agent.spawned: the card must not stay up as a live agent
+      if (this.state.agents.get(agentId)?.status !== "exited") {
+        const message = e instanceof Error ? e.message : String(e)
+        rt.closing = true
+        this.emit({ type: "agent.exited", data: { code: null, reason: message } }, agentId)
+        // it can fail after its session started (a first prompt that throws): that CLI must not run on
+        if (rt.session) void this.closeSession(rt, rt.session)
+        await this.onExited(rt, message)
+      }
+      throw e
+    }
+  }
+
+  /** The part of spawn() after agent.spawned: provider, workspace, the adapter session, first prompt. */
+  private async startAgent(
+    rt: AgentRuntime,
+    params: SpawnArgs,
+    s: {
+      adapter: AgentAdapter
+      profile: BatonConfig["agents"][string] | undefined
+      model: string | undefined
+      approval: ApprovalMode
+      systemPrompt: string
+    },
+  ): Promise<AgentInfo> {
+    const { adapter, profile, model, approval, systemPrompt } = s
+    const info = rt.info
+    const { agentId, name } = info
     const providerId = profile?.provider
     const providerCfg = providerId ? this.config.providers[providerId] : undefined
     const provider = providerCfg
@@ -775,7 +907,7 @@ export class Runtime {
     if (params.adoptWorkspace) info.cwd = this.collab.adopt(rt, params.adoptWorkspace)
     else if (isolation === "worktree") {
       try {
-        info.cwd = await this.collab.prepare(rt, "worktree")
+        info.cwd = await this.collab.prepare(rt, "worktree", params.seedFrom)
       } catch (e) {
         const message = e instanceof Error ? e.message : String(e)
         rt.closing = true
@@ -802,20 +934,32 @@ export class Runtime {
     const ac = new AbortController()
     rt.startAbort = ac
     let session: AgentSession
+    // the user's own MCP servers (config, .mcp.json, ~/.claude.json) next to Baton's bus
+    const userMcp = await userMcpServers(
+      this,
+      { name, adapter: adapter.id, profile: params.adapter, role: params.role, isOrchestrator: !!params.isOrchestrator },
+      rt.caps,
+      agentId,
+    )
     const startCfg: SessionConfig = {
       agentId,
       name,
       cwd: info.cwd,
       model: model && providerCfg?.models?.[model] ? providerCfg.models[model] : model,
+      ...(rt.info.effort ? { effort: rt.info.effort as EffortLevel } : {}),
       provider,
       systemPrompt,
       // identity travels as a bearer header, not in the URL (URLs end up in process lists and logs)
-      mcpServers: this.mcpBaseUrl && rt.caps.mcp ? [{ name: "baton", url: `${this.mcpBaseUrl}/mcp`, headers: { Authorization: `Bearer ${rt.token}` } }] : [],
+      mcpServers: [
+        ...(this.mcpBaseUrl && rt.caps.mcp ? [{ name: "baton", url: `${this.mcpBaseUrl}/mcp`, headers: { Authorization: `Bearer ${rt.token}` } }] : []),
+        ...userMcp,
+      ],
       approval,
       env: { ...this.collab.workspaces.env(agentId), ...profile?.env, BATON_AGENT: name, BATON_AGENT_ID: agentId, BATON_PROJECT_ROOT: this.projectRoot },
       command: profile?.command,
       args: profile?.args,
       resumeId: params.resumeId,
+      ...(planKind(this, agentId) === "native" ? { plan: true } : {}),
       // the lead's directory also receives merges — don't attribute those to its own commands
       options: {
         ...(params.isOrchestrator ? { shellDiffs: false } : {}),
@@ -827,9 +971,11 @@ export class Runtime {
       },
     }
     rt.startCfg = { ...startCfg, resumeId: undefined }
+    const settled = this.startGate(rt)
     try {
       session = await adapter.start(startCfg, this.sessionContext(rt, ac.signal))
     } catch (e) {
+      settled()
       rt.startAbort = undefined
       rt.earlyAnswers = undefined
       const message = e instanceof Error ? e.message : String(e)
@@ -845,11 +991,13 @@ export class Runtime {
     if (rt.closing) {
       // killed (or exited) while the adapter was starting: nobody else would ever close this session
       rt.earlyAnswers = undefined
-      await Promise.race([session.close().catch(() => {}), new Promise((r) => setTimeout(r, 5000))])
+      this.closeLateSession(rt, session)
+      settled()
       throw new Error(`${name} was stopped while starting`)
     }
     rt.session = session
     this.leftovers.track(agentId, session.pids?.() ?? [])
+    settled()
     if (params.restore) {
       rt.restoredFrom = params.restore
       this.freshSession(rt, params.resumeId, params.restore)
@@ -950,7 +1098,7 @@ export class Runtime {
     const agentId = rt.info.agentId
     await rt.sleepClose
     // the run's autonomy may have changed while it slept
-    const approval = capApproval(effectiveApproval(rt.baseApproval, this.autonomy), rt.info.access ?? "write")
+    const approval = planCap(this, agentId, capApproval(effectiveApproval(rt.baseApproval, this.autonomy), rt.info.access ?? "write"))
     if (approval !== rt.info.approval) {
       rt.info.approval = approval
       this.emit({ type: "agent.updated", data: { approval } }, agentId)
@@ -959,9 +1107,14 @@ export class Runtime {
     const ac = new AbortController()
     rt.startAbort = ac
     let session: AgentSession
+    const settled = this.startGate(rt)
     try {
-      session = await rt.adapter.start({ ...cfg, name: rt.info.name, approval, resumeId: s.resumeId }, this.sessionContext(rt, ac.signal))
+      session = await rt.adapter.start(
+        { ...cfg, name: rt.info.name, approval, resumeId: s.resumeId, plan: planKind(this, agentId) === "native" },
+        this.sessionContext(rt, ac.signal),
+      )
     } catch (e) {
+      settled()
       rt.startAbort = undefined
       const message = e instanceof Error ? e.message : String(e)
       if (rt.closing) throw new Error(`${rt.info.name} was stopped while waking`)
@@ -974,12 +1127,14 @@ export class Runtime {
     }
     rt.startAbort = undefined
     if (rt.closing) {
-      await Promise.race([session.close().catch(() => {}), new Promise((r) => setTimeout(r, 5000))])
+      this.closeLateSession(rt, session)
+      settled()
       throw new Error(`${rt.info.name} was stopped while waking`)
     }
     rt.sleeping = undefined
     rt.session = session
     this.leftovers.track(agentId, session.pids?.() ?? [])
+    settled()
     this.freshSession(rt, s.resumeId, { runId: this.runId, agentId })
     rt.idleSince = rt.lastEventAt = Date.now()
     const st = this.state.agents.get(agentId)?.status
@@ -1029,6 +1184,9 @@ export class Runtime {
   private onAgentEvent(rt: AgentRuntime, ev: AgentEvent) {
     if (this.closed) return
     const agentId = rt.info.agentId
+    // already reported gone (killed: kill() says so first): the adapter's own exit and anything
+    // it sends while shutting down would bring the card back or record the exit twice
+    if (this.state.agents.get(agentId)?.status === "exited") return
     if (ev.type === "permission.resolved" && this.resolvedRequests.has(ev.data.requestId)) return
     // the user's answer is recorded already; a cancel the adapter reports afterwards changes nothing
     if (ev.type === "question.answered" && !this.state.questions.has(ev.data.requestId)) return
@@ -1054,6 +1212,7 @@ export class Runtime {
       return
     }
     rt.lastEventAt = stored.ts
+    this.hooks.onEvent(this.hookAgent(rt), stored.type, stored.data as unknown as Record<string, unknown>)
     if (rt.flagged === "stalled") rt.flagged = undefined
     if (stored.type === "tool.call") {
       rt.bg.call(stored.data)
@@ -1136,7 +1295,7 @@ export class Runtime {
         }
         break
       case "permission.requested":
-        this.routePermission(rt, stored.data.requestId, stored.data.title, stored.data.kind, stored.data.detail, stored.data.options)
+        this.routePermission(rt, stored.data.requestId, stored.data.title, stored.data.kind, stored.data.detail, stored.data.options, stored.data.toolCallId)
         break
       case "question.requested": {
         // only the user answers questions: no policy, no autonomy level, no timeout
@@ -1158,11 +1317,13 @@ export class Runtime {
         rt.closing = true
         this.checkpoints.forget(agentId)
         this.collab.onEvent(rt, stored)
+        onPlanEvent(this, rt, stored)
         void this.onExited(rt, stored.data.reason ?? (stored.data.code ? `exit code ${stored.data.code}` : "exited"))
         return
     }
     this.checkpoints.onEvent(rt, stored)
     this.collab.onEvent(rt, stored)
+    onPlanEvent(this, rt, stored)
   }
 
   /** Store the last output of commands that never reported a result (the turn ended without one). */
@@ -1226,6 +1387,8 @@ export class Runtime {
     rt.liveOutput.clear()
     for (const w of [...rt.waiters]) w()
     this.policy.forgetAgent(rt.info.agentId)
+    // its checks (queued or running, with their process trees) go with it
+    this.checks.cancel(rt.info.agentId)
     await this.screens.closeAgent(rt.info.agentId).catch(() => {})
     for (const [id, ask] of this.asks) if (ask.agentId === rt.info.agentId) void this.resolvePermission(rt.info.agentId, id, "no", "cancelled")
     for (const i of rt.inputs.splice(0))
@@ -1235,14 +1398,22 @@ export class Runtime {
       this.reportResult(rt, "failed")
     } else this.collab.onResult(rt, "failed")
     if (!this.closed) this.reviewLoops.onReviewerExit(rt, reason)
-    if (!this.closed) await this.collab.remove(rt.info.agentId).catch(() => {})
-    // the entry stays (names, reviews and results still refer to it); what it held goes
-    rt.session = undefined
-    this.sweepLeftovers(rt, true, worktree)
     rt.inbox.length = 0
     rt.deliveries.length = 0
     rt.turnEdits.clear()
     rt.openTools.clear()
+    // removing a worktree runs git: nobody waits for it (kill answers without it)
+    rt.cleanedUp = (async () => {
+      // the leftover sweep looks at what the session's tree left behind: after it ended
+      // killed while its adapter was starting: the late session's close comes first
+      if (rt.startSettled) await rt.startSettled
+      if (rt.sleepClose) await rt.sleepClose
+      if (rt.sessionClosed) await rt.sessionClosed
+      if (!this.closed) await this.collab.remove(rt.info.agentId).catch(() => {})
+      // the entry stays (names, reviews and results still refer to it); what it held goes
+      rt.session = undefined
+      this.sweepLeftovers(rt, true, worktree)
+    })()
   }
 
   private authHinted = new Set<string>()
@@ -1279,7 +1450,11 @@ export class Runtime {
    * the orchestrator or the agent's parent) makes the agent's next turn result flow back to
    * the sender as a `result` bus message.
    */
-  async promptAgent(agentId: string, text: string, opts: { from?: string; delivery?: Delivery; expectResult?: boolean } = {}): Promise<void> {
+  async promptAgent(
+    agentId: string,
+    text: string,
+    opts: { from?: string; delivery?: Delivery; expectResult?: boolean; images?: PromptImage[] } = {},
+  ): Promise<void> {
     const rt = this.agents.get(agentId)
     const heldError = (a: AgentRuntime) =>
       new Error(`${a.info.name} is taken over by ${a.held?.by ?? "the user"}: hand it back first (messages wait until then)`)
@@ -1293,6 +1468,12 @@ export class Runtime {
     const fromAgent = opts.from ? this.agents.get(opts.from) : undefined
     const dispatcher = !!fromAgent && (fromAgent.info.isOrchestrator || rt.info.parentId === fromAgent.info.agentId)
     if (fromAgent && (opts.expectResult ?? dispatcher)) rt.resultTo.add(fromAgent.info.agentId)
+    // what the user typed: hooks get this, not the brief / style / plan notes Baton puts in front of it
+    const typed = text
+    // images: as images to an adapter that takes them, else their saved paths in the text
+    const pics = imagePrompt(text, opts.images, rt.caps)
+    text = pics.text
+    const withPics = (i: PromptInput): PromptInput => (pics.images ? { ...i, images: pics.images } : i)
     // a fresh session that should have continued an earlier one: it gets where it was first
     if (rt.restoreBrief) {
       const from = rt.restoreBrief
@@ -1300,20 +1481,33 @@ export class Runtime {
       const brief = await this.checkpoints.brief(rt, from).catch(() => undefined)
       if (brief) text = `${brief}\n\n---\n\n${text}`
     }
-    const input = { text, from: fromAgent?.info.name ?? opts.from }
+    const styled = prepareStyle(this, rt, text)
+    text = styled.text
+    const input = { text: planPrompt(this, agentId, text), from: fromAgent?.info.name ?? opts.from }
+    if (!fromAgent && opts.from !== "baton") this.hooks.fire({ event: "user_prompt", agent: this.hookAgent(rt), prompt: typed })
     const delivery = opts.delivery ?? "queue"
-    if (!rt.session || rt.closing) throw new Error(`agent ${agentId} is not running`)
+    if (!rt.session || rt.closing) {
+      styled.rollback()
+      throw new Error(`agent ${agentId} is not running`)
+    }
     const session = rt.session
     rt.prompting = (rt.prompting ?? 0) + 1
     try {
+      // only awaited when a snapshot is really taken: a prompt is otherwise delivered in the same tick
+      const snap = rewindBeforeTurn(this, rt, text, delivery)
+      if (snap) await snap
       if (delivery === "interrupt" && rt.busy) {
         await session.interrupt()
-        await session.prompt(input)
+        await session.prompt(withPics(input))
       } else if (delivery === "steer" && rt.busy && rt.caps.steer && session.steer) {
-        await session.steer(input)
+        await session.steer(withPics(input))
       } else {
-        await session.prompt(input)
+        await session.prompt(withPics(input))
       }
+    } catch (e) {
+      // not delivered: the next prompt must carry the style note again
+      styled.rollback()
+      throw e
     } finally {
       rt.prompting = Math.max(0, (rt.prompting ?? 1) - 1)
     }
@@ -1325,16 +1519,57 @@ export class Runtime {
     await rt.session.interrupt()
   }
 
+  /**
+   * Stop an agent. It is reported gone at once; its session closes in the background (a grace of
+   * killGraceMs, then its process tree is force-ended) and its workspace is cleaned up after.
+   */
   async kill(agentId: string): Promise<void> {
     const rt = this.agents.get(agentId)
     if (!rt || rt.closing) return
     rt.closing = true
     rt.startAbort?.abort()
-    try {
-      await Promise.race([rt.session?.close(), new Promise((r) => setTimeout(r, 5000))])
-    } catch {}
     if (this.state.agents.get(agentId)?.status !== "exited") this.emit({ type: "agent.exited", data: { code: 0, reason: "killed" } }, agentId)
+    if (rt.session) this.closeSession(rt, rt.session)
     await this.onExited(rt, "killed")
+  }
+
+  /** Mark an adapter start under way; call the result once the session is kept or being closed. */
+  private startGate(rt: AgentRuntime): () => void {
+    let done!: () => void
+    rt.startSettled = new Promise<void>((r) => {
+      done = r
+    })
+    return done
+  }
+
+  /** A session that started after its agent was killed: track what it runs, then close it. */
+  private closeLateSession(rt: AgentRuntime, session: AgentSession) {
+    this.leftovers.track(rt.info.agentId, session.pids?.() ?? [])
+    void this.closeSession(rt, session)
+  }
+
+  /** Close a session in the background: gracefully for killGraceMs, then end its process tree. */
+  private closeSession(rt: AgentRuntime, session: AgentSession): Promise<void> {
+    if (rt.sessionClosed) return rt.sessionClosed
+    const pids = session.pids?.() ?? []
+    const grace = this.killGraceMs
+    rt.sessionClosed = (async () => {
+      let timer: ReturnType<typeof setTimeout> | undefined
+      const closed = await Promise.race([
+        Promise.resolve()
+          .then(() => session.close())
+          .then(
+            () => true,
+            () => true,
+          ),
+        new Promise<false>((r) => {
+          timer = setTimeout(() => r(false), grace)
+        }),
+      ])
+      clearTimeout(timer)
+      if (!closed) await Promise.all(pids.map((pid) => killProcessTree(pid, "SIGKILL").catch(() => {})))
+    })()
+    return rt.sessionClosed
   }
 
   /** After an agent stopped (its tree already ended): look for what it left running. */
@@ -1411,6 +1646,11 @@ export class Runtime {
   /** A lead being started: whoever else needs one (a task, a resume) waits for it instead of starting a second. */
   private leadStarting?: Promise<AgentInfo>
 
+  /** Resolves once a lead that is being started has come up (or failed); /new waits for it before ending the run. */
+  async leadStartSettled(): Promise<void> {
+    await this.leadStarting?.catch(() => {})
+  }
+
   /** Start the lead, unless one is running or already starting (then that one). */
   async spawnLead(params: SpawnParams & { resumeId?: string; restore?: { runId: string; agentId: string } }): Promise<AgentRuntime> {
     for (;;) {
@@ -1419,11 +1659,20 @@ export class Runtime {
       if (!this.leadStarting) break
       await this.leadStarting.catch(() => {})
     }
-    const starting = this.spawn({ ...params, isOrchestrator: true })
+    // a model chosen before the lead existed (/model orchestrator <model>) is used once, then forgotten
+    const pending = this.state.leadModel
+    if (pending) this.emit({ type: "orch.model", data: {} })
+    const pendingEffort = this.state.leadEffort
+    if (pendingEffort) this.emit({ type: "orch.effort", data: {} })
+    const starting = this.spawn({ ...params, model: params.model ?? pending, effort: params.effort ?? pendingEffort, isOrchestrator: true })
     this.leadStarting = starting
     try {
       const info = await starting
       return this.agents.get(info.agentId) as AgentRuntime
+    } catch (e) {
+      if (pending) this.emit({ type: "orch.model", data: { model: pending } }) // the choice survives a failed start
+      if (pendingEffort) this.emit({ type: "orch.effort", data: { effort: pendingEffort } })
+      throw e
     } finally {
       if (this.leadStarting === starting) this.leadStarting = undefined
     }
@@ -1723,7 +1972,11 @@ export class Runtime {
    * when the adapter can, else held until the turn ends (cancellable and editable until then).
    * Every step is an `input.*` event, so any client can show what is still pending.
    */
-  async userInput(agentId: string, text: string, opts: { who?: string; mode?: "steer" | "queue" } = {}): Promise<string> {
+  async userInput(
+    agentId: string,
+    text: string,
+    opts: { who?: string; mode?: "steer" | "queue"; attach?: string; images?: PromptImage[] } = {},
+  ): Promise<string> {
     const rt = this.agents.get(agentId)
     if (!rt || !this.reachable(rt) || rt.closing) throw new Error(`agent ${agentId} is not running`)
     // a sleeping agent is idle: its input goes in as a prompt (which wakes it)
@@ -1734,9 +1987,29 @@ export class Runtime {
     const mode: UserInput["mode"] = waiting ? "steer" : opts.mode === "queue" || !canSteer ? "queue" : "steer"
     // the run is named after the first thing asked of it
     if (!this.state.title) this.setTitle(titleFromTask(text), "auto")
-    const input: UserInput = { inputId: newId("in"), text, mode, handed: false, ...(opts.who ? { author: opts.who } : {}) }
+    const input: UserInput = {
+      inputId: newId("in"),
+      text,
+      mode,
+      handed: false,
+      ...(opts.who ? { author: opts.who } : {}),
+      ...(opts.attach ? { attach: opts.attach } : {}),
+      ...(opts.images?.length ? { images: opts.images } : {}),
+    }
     rt.inputs.push(input)
-    this.emit({ type: "input.pending", data: { inputId: input.inputId, text, mode, ...(opts.who ? { author: opts.who } : {}) } }, agentId)
+    this.emit(
+      {
+        type: "input.pending",
+        data: {
+          inputId: input.inputId,
+          text,
+          mode,
+          ...(opts.who ? { author: opts.who } : {}),
+          ...(input.images ? { images: input.images.map(imageMeta) } : {}),
+        },
+      },
+      agentId,
+    )
     if (waiting) for (const w of [...rt.waiters]) w()
     else if (idle) this.flushInputs(rt)
     else if (mode === "steer" && canSteer) await this.handSteer(rt, input)
@@ -1747,7 +2020,7 @@ export class Runtime {
   private async handSteer(rt: AgentRuntime, input: UserInput) {
     input.handed = true
     try {
-      await this.promptAgent(rt.info.agentId, input.text, { from: "user", delivery: "steer" })
+      await this.promptAgent(rt.info.agentId, input.text + (input.attach ?? ""), { from: "user", delivery: "steer", images: input.images })
     } catch {
       if (!rt.inputs.includes(input)) return
       input.handed = false
@@ -1768,7 +2041,11 @@ export class Runtime {
     const held = rt.inputs.filter((i) => !i.handed)
     if (rt.held || !held.length || rt.busy || rt.finishing || rt.closing || !this.reachable(rt) || rt.waiters.size > 0) return false
     for (const i of held) i.handed = true
-    void this.promptAgent(rt.info.agentId, held.map((i) => i.text).join("\n\n"), { from: "user" }).then(
+    const images = held.flatMap((i) => i.images ?? [])
+    void this.promptAgent(rt.info.agentId, held.map((i) => i.text + (i.attach ?? "")).join("\n\n"), {
+      from: "user",
+      ...(images.length ? { images } : {}),
+    }).then(
       () => {
         for (const i of held) this.inputDelivered(rt, i, "prompt")
       },
@@ -1816,7 +2093,10 @@ export class Runtime {
     if (!rt) return { messages: [], following: 0 }
     const held = rt.inputs.filter((i) => !i.handed)
     for (const i of held) this.inputDelivered(rt, i, "wait")
-    return { messages: held.map((i) => ({ text: i.text, ...(i.author ? { author: i.author } : {}) })), following: rt.inputs.length }
+    return {
+      messages: held.map((i) => ({ text: i.text + (i.attach ?? "") + imageFallbackText(i.images), ...(i.author ? { author: i.author } : {}) })),
+      following: rt.inputs.length,
+    }
   }
 
   /** Withdraw a message the agent has not received yet (only while the daemon still holds it). */
@@ -1831,8 +2111,12 @@ export class Runtime {
     const t = text.trim()
     if (!t) throw new Error("message is empty")
     const { rt, input } = this.heldInput(inputId)
-    input.text = t
-    this.emit({ type: "input.updated", data: { inputId, text: t } }, rt.info.agentId)
+    const names = [...this.agents.values()].map((a) => a.info.name)
+    const img = editedImages(t, input.images, this.projectRoot, names)
+    input.text = img.text
+    input.images = img.images.length ? img.images : undefined
+    input.attach = inlineFileMentions(img.text, this.projectRoot, names) || undefined
+    this.emit({ type: "input.updated", data: { inputId, text: img.text } }, rt.info.agentId)
   }
 
   private heldInput(inputId: string): { rt: AgentRuntime; input: UserInput } {
@@ -1879,6 +2163,7 @@ export class Runtime {
     if (rt.provisional && outcome === "ok" && !rt.failReason)
       text = `⚠ PROVISIONAL: ${rt.info.name} ended its turn while ${rt.provisional} — this may not be its final result. Ask it for the outcome (or wait for its next message) before acting on it.\n\n${text}`
     rt.provisional = undefined
+    text = planResultText(this, rt, text, outcome)
     // a review verdict travels with the reviewer's own result: the lead gets it once
     // (a fail reason is never dropped; a summary that only repeats the verdict is)
     if (review) text = rt.failReason || !summary || !review.includes(summary) ? `${review}\n\n${text}` : review
@@ -2019,20 +2304,51 @@ export class Runtime {
     return this.passGates(rt, snap)
   }
 
+  /**
+   * Run a check command in the agent's workspace through the project's check queue. While it waits,
+   * its tool call and the agent's status say so (a "ready" worker with nothing happening is waiting
+   * for its check, not stuck).
+   */
+  private async runCheck(rt: AgentRuntime, cmd: string, toolCallId: string, title: string, what: string): Promise<CheckResult> {
+    const id = rt.info.agentId
+    const show = (s: CheckState) => {
+      if (rt.closing) return
+      const detail = s.state === "queued" ? `${what} queued (${s.ahead} ahead)` : `running its ${what}`
+      this.emit({ type: "tool.update", data: { toolCallId, title: s.state === "queued" ? `${title} (queued, ${s.ahead} ahead)` : title } }, id)
+      const st = this.state.agents.get(id)?.status
+      if (st === "ready" || st === "busy") this.emit({ type: "agent.status", data: { status: st, detail } }, id)
+    }
+    const r = await this.checks.run({
+      cmd,
+      cwd: rt.info.cwd,
+      env: this.collab.workspaces.env(id),
+      timeoutMs: 10 * 60_000,
+      owner: id,
+      key: `${cmd}\0${rt.info.cwd}`,
+      onState: show,
+    })
+    const st = this.state.agents.get(id)?.status
+    if (!rt.closing && (st === "ready" || st === "busy")) this.emit({ type: "agent.status", data: { status: st } }, id)
+    return r
+  }
+
   /** One house-rule command in the agent's workspace, shown as a tool call (through the policy, like the acceptance check). */
-  private async runRuleCommand(rt: AgentRuntime, cmd: string, what: string): Promise<{ ok: boolean; skipped?: boolean; code: number | null; output: string }> {
+  private async runRuleCommand(
+    rt: AgentRuntime,
+    cmd: string,
+    what: string,
+  ): Promise<{ ok: boolean; skipped?: boolean; aborted?: boolean; code: number | null; output: string }> {
     const id = rt.info.agentId
     let d = this.policy.decide({ agentId: id, agentName: rt.info.name, adapter: rt.info.adapter, title: `Bash(${cmd})`, kind: "execute", detail: cmd })
     if (d === "ask") d = (await this.askUser(id, `run ${rt.info.name}'s house-rule ${what}?`, cmd)) ? "allow" : "deny"
     if (d === "deny") return { ok: true, skipped: true, code: null, output: "" }
     const toolCallId = newId("rule")
-    this.emit({ type: "tool.call", data: { toolCallId, kind: "execute", name: "house-rules", title: `House rules: ${cmd}`, status: "in_progress" } }, id)
-    const r = await runCapture(shellCommand(cmd), { cwd: rt.info.cwd, timeoutMs: 10 * 60_000, env: this.collab.workspaces.env(id) }).catch((e: unknown) => ({
-      code: null as number | null,
-      stdout: "",
-      stderr: e instanceof Error ? e.message : String(e),
-    }))
-    const output = `${r.stdout}${r.stderr}`.trim().split("\n").slice(-40).join("\n")
+    const title = `House rules: ${cmd}`
+    this.emit({ type: "tool.call", data: { toolCallId, kind: "execute", name: "house-rules", title, status: "in_progress" } }, id)
+    const r = await this.runCheck(rt, cmd, toolCallId, title, "house-rule check")
+    // stopped meanwhile (killed, shutdown): that says nothing about the work, and nobody is left to tell
+    if (rt.closing || r.aborted) return { ok: false, aborted: true, code: r.code, output: "" }
+    const output = r.output.trim().split("\n").slice(-40).join("\n")
     const ok = r.code === 0
     this.emit(
       {
@@ -2063,7 +2379,7 @@ export class Runtime {
     const cmds = [...(rules.format ? [{ cmd: rules.format, what: "formatter" }] : []), ...rules.checks.map((cmd) => ({ cmd, what: "check" }))]
     for (const { cmd, what } of cmds) {
       const r = await this.runRuleCommand(rt, cmd, what)
-      if (rt.closing) return false
+      if (rt.closing || r.aborted) return false
       if (r.skipped) skipped.push(cmd)
       else if (r.ok) ran.push(what === "formatter" ? "format" : `\`${cmd}\``)
       else problems.push(`${what} \`${cmd}\` exited ${r.code ?? "(timed out)"}:\n${r.output}`)
@@ -2114,15 +2430,14 @@ export class Runtime {
       return this.passGates(rt, snap)
     }
     const toolCallId = newId("acc")
-    this.emit({ type: "tool.call", data: { toolCallId, kind: "execute", name: "acceptance", title: `Acceptance: ${cmd}`, status: "in_progress" } }, id)
-    const r = await runCapture(shellCommand(cmd), { cwd: rt.info.cwd, timeoutMs: 10 * 60_000, env: this.collab.workspaces.env(id) }).catch((e: unknown) => ({
-      code: null as number | null,
-      stdout: "",
-      stderr: e instanceof Error ? e.message : String(e),
-    }))
-    if (rt.closing) return
-    const output = `${r.stdout}${r.stderr}`.trim().split("\n").slice(-40).join("\n")
+    const title = `Acceptance: ${cmd}`
+    this.emit({ type: "tool.call", data: { toolCallId, kind: "execute", name: "acceptance", title, status: "in_progress" } }, id)
+    const r = await this.runCheck(rt, cmd, toolCallId, title, "acceptance check")
+    if (rt.closing || r.aborted) return
+    const output = r.output.trim().split("\n").slice(-40).join("\n")
     const ok = r.code === 0
+    // failed only because the machine was overloaded: says nothing about the work, so it costs no try
+    const why = ok ? undefined : inconclusive(r, this.checks.cores)
     this.emit(
       {
         type: "tool.update",
@@ -2130,11 +2445,22 @@ export class Runtime {
           toolCallId,
           status: ok ? "completed" : "failed",
           content: [{ type: "terminal", terminalId: toolCallId, command: cmd, output, exitCode: r.code }],
-          summary: ok ? "passed" : `failed (exit ${r.code ?? "timeout"})`,
+          summary: ok ? "passed" : why ? `inconclusive: ${why}` : `failed (exit ${r.code ?? "timeout"})`,
         },
       },
       id,
     )
+    if (why && !rt.acceptanceRetried) {
+      rt.acceptanceRetried = true
+      const text = `${rt.info.name}'s acceptance check \`${cmd}\` was inconclusive (${why}). It doesn't count as one of its tries: Baton runs it again once the load drops.`
+      this.emit({ type: "orch.note", data: { level: "warn", text } }, id)
+      this.notifyLeadAbout(rt, text)
+      await this.checks.calm()
+      if (rt.closing) return
+      return this.checkAcceptance(rt, snap)
+    }
+    const overloadNote = why ? ` — inconclusive again (${why}), so it counts this time` : ""
+    rt.acceptanceRetried = false
     if (ok) {
       this.emit({ type: "acceptance.result", data: { passed: true, command: cmd, failures: rt.acceptanceTries ?? 0 } }, id)
       rt.acceptanceTries = 0
@@ -2151,13 +2477,13 @@ export class Runtime {
           from: "baton",
           to: id,
           kind: "chat",
-          body: `Your acceptance check failed: \`${cmd}\` exited ${r.code ?? "(timed out)"}.\n\n${output}\n\nFix it, run the check yourself, then finish again.`,
+          body: `Your acceptance check failed: \`${cmd}\` exited ${r.code ?? "(timed out)"}${overloadNote}.\n\n${output}\n\nFix it, run the check yourself, then finish again.`,
         })
         return
       } catch {}
     }
     rt.acceptanceTries = 0
-    rt.acceptanceNote = `acceptance ✗ \`${cmd}\` still failing (exit ${r.code ?? "timeout"}):\n${output.split("\n").slice(-15).join("\n")}`
+    rt.acceptanceNote = `acceptance ✗ \`${cmd}\` still failing (exit ${r.code ?? "timeout"})${overloadNote}:\n${output.split("\n").slice(-15).join("\n")}`
     this.reportResult(rt, "failed", snap)
   }
 
@@ -2293,6 +2619,45 @@ export class Runtime {
     kind: ToolKind | undefined,
     detail: string | undefined,
     options: PermissionOption[],
+    toolId?: string,
+  ) {
+    if (this.hooks.has("pre_tool")) {
+      const call = toolId ? this.hooks.toolCall(toolId) : undefined
+      void this.hooks
+        .preTool({
+          event: "pre_tool",
+          agent: this.hookAgent(rt),
+          toolName: call?.name ?? toolNameOf(title),
+          toolInput: call?.rawInput ?? (detail !== undefined ? { command: detail, title } : { title }),
+          toolUseId: toolId,
+        })
+        .then((v) => {
+          if (!v) return this.routePermission2(rt, requestId, title, kind, detail, options)
+          this.emit({ type: "orch.note", data: { level: "warn", text: `${rt.info.name}: hook ${v.by} blocked "${title}": ${v.blocked}` } }, rt.info.agentId)
+          const opt = pickOption(options, "deny")
+          void this.resolvePermission(rt.info.agentId, requestId, opt?.optionId ?? null, "policy").then(() => {
+            try {
+              this.send({ from: "baton", to: rt.info.agentId, body: `A pre_tool hook blocked "${title}": ${v.blocked}`, kind: "system", delivery: "steer" })
+            } catch {}
+          })
+        })
+        .catch(() => this.routePermission2(rt, requestId, title, kind, detail, options))
+      return
+    }
+    this.routePermission2(rt, requestId, title, kind, detail, options)
+  }
+
+  private hookAgent(rt: AgentRuntime): HookAgent {
+    return { agentId: rt.info.agentId, name: rt.info.name, adapter: rt.info.adapter, cwd: rt.info.cwd }
+  }
+
+  private routePermission2(
+    rt: AgentRuntime,
+    requestId: string,
+    title: string,
+    kind: ToolKind | undefined,
+    detail: string | undefined,
+    options: PermissionOption[],
   ) {
     const req = { agentId: rt.info.agentId, agentName: rt.info.name, adapter: rt.info.adapter, title, kind, detail }
     const decision = this.policy.decide(req)
@@ -2311,8 +2676,9 @@ export class Runtime {
       const timeout = this.config.policy.timeout_s
       if (timeout > 0) {
         setTimeout(() => {
-          if (this.state.approvals.has(requestId))
-            void this.resolvePermission(rt.info.agentId, requestId, pickOption(options, "deny")?.optionId ?? null, "timeout")
+          const pending = this.state.approvals.get(requestId)
+          // a plan waits for the user however long it takes: denied by a timer, the agent would idle in plan mode
+          if (pending && !pending.plan) void this.resolvePermission(rt.info.agentId, requestId, pickOption(options, "deny")?.optionId ?? null, "timeout")
         }, timeout * 1000).unref?.()
       }
       return
@@ -2392,6 +2758,7 @@ export class Runtime {
     who?: string,
     reason?: string,
   ) {
+    if (resolveOwnPlan(this, agentId, requestId, optionId, by, who, reason)) return
     const why = by === "user" ? reason?.replace(/\s+/g, " ").trim().slice(0, 500) || undefined : undefined
     const ask = this.asks.get(requestId)
     if (ask) {
@@ -2421,6 +2788,7 @@ export class Runtime {
         opt.kind,
       )
     }
+    if (by === "user") onPermissionAnswered(this, rt, pending, opt?.kind)
     this.resolvedRequests.add(requestId)
     if (this.resolvedRequests.size > 5000) this.resolvedRequests.delete(this.resolvedRequests.values().next().value as string)
     const denied = !opt || opt.kind.startsWith("reject")
@@ -2581,6 +2949,7 @@ export class Runtime {
     // a budget set for this run (/budget) outlives config reloads, unless the config now allows more
     if (this.runBudgetOverride && (!next.budget.run_usd || next.budget.run_usd < this.runBudgetOverride)) next.budget.run_usd = this.runBudgetOverride
     this.policy.configure(next.policy.preset, next.policy.rules)
+    this.hooks.reload()
     this.collab.workspaces.configure(next.workspace)
     this.recheckBudgetStops()
     if (autonomyChanged) void this.setAutonomy(next.policy.autonomy)
@@ -2625,7 +2994,7 @@ export class Runtime {
     if (changed) this.emit({ type: "run.autonomy", data: { mode } })
     for (const rt of this.agents.values()) {
       if (rt.closing || !rt.session) continue
-      const next = capApproval(effectiveApproval(rt.baseApproval, mode), rt.info.access ?? "write")
+      const next = planCap(this, rt.info.agentId, capApproval(effectiveApproval(rt.baseApproval, mode), rt.info.access ?? "write"))
       if (next === rt.info.approval) continue
       if (!rt.session.setApproval) {
         pending.push(rt.info.name)
@@ -2668,11 +3037,15 @@ export class Runtime {
     if (this.closed) return
     if (this.heartbeatTimer) clearInterval(this.heartbeatTimer)
     if (this.watchdogTimer) clearInterval(this.watchdogTimer)
+    clearTimeout(this.warmTimer)
     this.shuttingDown = true
     this.resources.close()
     // what was still running is what resuming this run brings back (agents killed earlier stay gone)
     const agents = [...this.agents.values()].filter((a) => !a.closing).map((a) => a.info.agentId)
     await Promise.all([...this.agents.keys()].map((id) => this.kill(id)))
+    this.checks.cancelAll()
+    // kill() doesn't wait for sessions to close or worktrees to go: shutting down does
+    await Promise.all([...this.agents.values()].flatMap((a) => [a.sessionClosed, a.cleanedUp]))
     // rules and resources.leftovers still apply; what nobody decided keeps running
     if (this.leftoverSweeps.size) await Promise.race([Promise.all([...this.leftoverSweeps]), new Promise((r) => setTimeout(r, 20_000))])
     this.leftovers.close()

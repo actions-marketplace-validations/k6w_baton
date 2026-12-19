@@ -1,9 +1,10 @@
 /**
  * SessionConfig → Claude Agent SDK options (binary, env, permission mode, MCP, provider).
  */
-import type { McpHttpServerConfig, Options, PermissionMode } from "@anthropic-ai/claude-agent-sdk"
+import type { McpServerConfig, Options, PermissionMode } from "@anthropic-ai/claude-agent-sdk"
 import type { ApprovalMode, SessionConfig } from "@batonsh/protocol"
 import { augmentedPath, which } from "@batonsh/protocol"
+import { privateMcpFile } from "./private-mcp.ts"
 
 /**
  * Variables Claude Code sets for its own child processes. If baton itself runs inside a
@@ -86,10 +87,15 @@ export function buildEnv(
   return env
 }
 
-export function buildMcpServers(cfg: Pick<SessionConfig, "mcpServers">): Record<string, McpHttpServerConfig> | undefined {
+/** Baton's bus plus the user's own servers, in the SDK's shape (stdio, streamable HTTP and SSE). */
+export function buildMcpServers(cfg: Pick<SessionConfig, "mcpServers">): Record<string, McpServerConfig> | undefined {
   if (!cfg.mcpServers?.length) return undefined
-  const out: Record<string, McpHttpServerConfig> = {}
-  for (const s of cfg.mcpServers) out[s.name] = { type: "http", url: s.url, ...(s.headers ? { headers: s.headers } : {}) }
+  const out: Record<string, McpServerConfig> = {}
+  for (const s of cfg.mcpServers)
+    out[s.name] =
+      s.type === "stdio"
+        ? { type: "stdio", command: s.command, ...(s.args?.length ? { args: s.args } : {}), ...(s.env && Object.keys(s.env).length ? { env: s.env } : {}) }
+        : { type: s.type ?? "http", url: s.url, ...(s.headers ? { headers: s.headers } : {}) }
   return out
 }
 
@@ -97,19 +103,29 @@ export function buildMcpServers(cfg: Pick<SessionConfig, "mcpServers">): Record<
 export function baseOptions(cfg: SessionConfig, binary: string): Options {
   const mode = permissionModeFor(cfg.approval)
   const extra = (cfg.options ?? {}) as Partial<Options>
+  const servers = cfg.mcpServers ?? []
+  const bus = buildMcpServers({ mcpServers: servers.filter((s) => s.name === "baton") })
+  const user = buildMcpServers({ mcpServers: servers.filter((s) => s.name !== "baton") })
+  const extraArgs: Record<string, string | null> = {
+    ...(user ? { "mcp-config": privateMcpFile(cfg.agentId, user) } : {}),
+    ...Object.fromEntries(argsToExtra(cfg.args ?? [])),
+  }
   return {
     cwd: cfg.cwd,
     pathToClaudeCodeExecutable: binary,
     env: buildEnv(cfg),
     ...(cfg.model ? { model: cfg.model } : {}),
-    permissionMode: mode,
+    ...(cfg.effort ? { effort: cfg.effort } : {}),
+    // Baton's plan mode is Claude Code's own: read-only until the plan (ExitPlanMode) is approved
+    permissionMode: cfg.plan ? "plan" : mode,
     // lets Baton's run-wide autonomy switch this session into yolo later (setPermissionMode);
     // the session only bypasses permissions once that mode is actually set
     allowDangerouslySkipPermissions: true,
     systemPrompt: { type: "preset", preset: "claude_code", ...(cfg.systemPrompt ? { append: cfg.systemPrompt } : {}) },
-    ...(buildMcpServers(cfg) ? { mcpServers: buildMcpServers(cfg) } : {}),
+    // Baton's bus rides in the SDK option; the user's servers (their tokens) in a private file, not on argv
+    ...(bus ? { mcpServers: bus } : {}),
     ...(cfg.resumeId ? { resume: cfg.resumeId } : {}),
-    ...(cfg.args?.length ? { extraArgs: Object.fromEntries(argsToExtra(cfg.args)) } : {}),
+    ...(Object.keys(extraArgs).length ? { extraArgs } : {}),
     includePartialMessages: true,
     // the CLI's own default and SDK 0.3's when omitted: workers obey CLAUDE.md,
     // permission allowlists and hooks. Pinned so an SDK whose default is isolation can't drop them.
@@ -120,6 +136,21 @@ export function baseOptions(cfg: SessionConfig, binary: string): Options {
 }
 
 /** ["--foo", "bar", "--flag"] → [["foo","bar"],["flag",null]] for Options.extraArgs. */
+const overrideWarned = new Set<string>()
+
+/**
+ * The profile's own `--mcp-config` arg replaces the private file with the user's MCP servers
+ * (one extra arg per flag): the warning for it, once per process and arg list; undefined otherwise.
+ */
+export function mcpConfigOverrideWarning(cfg: Pick<SessionConfig, "args" | "mcpServers">): string | undefined {
+  if (!cfg.mcpServers?.some((s) => s.name !== "baton")) return undefined
+  if (!argsToExtra(cfg.args ?? []).some(([k]) => k === "mcp-config")) return undefined
+  const key = (cfg.args ?? []).join("\0")
+  if (overrideWarned.has(key)) return undefined
+  overrideWarned.add(key)
+  return "claude: this profile's own --mcp-config arg replaces the file Baton writes with your MCP servers ([mcp.servers], .mcp.json, ~/.claude.json): its agents run without them. Remove the arg, or add those servers to its file."
+}
+
 function argsToExtra(args: string[]): [string, string | null][] {
   const out: [string, string | null][] = []
   for (let i = 0; i < args.length; i++) {
