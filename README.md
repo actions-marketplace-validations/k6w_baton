@@ -1,10 +1,34 @@
-> **Available on GitHub Marketplace!** Comment `/baton <task>` on any issue or PR to have AI agents fix it automatically. [Set it up →](#github-action)
-
 <p align="center">
-  <img src="docs/assets/logo.svg" width="84" height="84" alt="">
+  <img src="docs/assets/logo.svg" width="96" height="96" alt="">
 </p>
 
 <h1 align="center">Baton</h1>
+
+<p align="center">
+  <b>Run your coding agents as one team, from one terminal.</b><br>
+  Claude Code, Codex, OpenCode, Gemini and others plan, build and review together, each in its own
+  copy of your project. Their work reaches your code only after your checks pass.
+</p>
+
+<p align="center">
+  <a href="https://baton.drwn.net/assets/media/launch.mp4">
+    <img src="docs/assets/launch.webp" alt="The launch film: Claude Code, Codex, Gemini and OpenCode grow into place, two rows of agents run past each other and stream into Baton; one task is split across four of them; Claude asks a question and gets an answer with one tap; Codex reviews its code line by line and approves it; the branches merge into main; the names of the agents roll by and stop at Baton" width="100%">
+  </a>
+</p>
+
+<p align="center">
+  <a href="https://baton.drwn.net/assets/media/launch.mp4"><b>Watch with sound</b></a> · 19 seconds · 1080p60 ·
+  <a href="docs/assets/NOTICE.md">Credits</a>
+</p>
+
+<p align="center">
+  <a href="#install">Install</a> ·
+  <a href="docs/quickstart.md">Quickstart</a> ·
+  <a href="docs/concepts.md">How it works</a> ·
+  <a href="#github-action">GitHub Action</a> ·
+  <a href="https://baton.drwn.net/">Website</a> ·
+  <a href="CHANGELOG.md">Changelog</a>
+</p>
 
 <p align="center">
   <a href="https://github.com/marketplace/actions/baton-ai-agents"><img src="https://img.shields.io/badge/GitHub_Marketplace-Baton_AI_Agents-purple?logo=github" alt="GitHub Marketplace"></a>
@@ -14,32 +38,13 @@
   <a href="LICENSE"><img src="https://img.shields.io/github/license/k6w/baton" alt="License"></a>
 </p>
 
-<p align="center">
-  <b>Run your coding agents as one team, from one terminal.</b><br>
-  Claude Code, Codex, OpenCode, Gemini and others plan, build and review together, each in its own
-  copy of your project. Their work reaches your code only after your checks pass.
-</p>
-
-<p align="center">
-  <a href="#install">Install</a> ·
-  <a href="docs/quickstart.md">Quickstart</a> ·
-  <a href="docs/concepts.md">How it works</a> ·
-  <a href="#github-action">GitHub Action</a> ·
-  <a href="https://k6w.github.io/baton/">Website</a> ·
-  <a href="CHANGELOG.md">Changelog</a>
-</p>
-
-<p align="center">
-  <img src="docs/assets/demo.gif" alt="A baton demo run: the task goes to a lead, four workers from different vendors start, one asks a multiple-choice question that is answered in the inbox, and their changes are reviewed and merged" width="100%">
-</p>
-
 Baton is a terminal app and a local daemon. You describe a task; a lead agent splits it up and hands
 the pieces to worker agents from any vendor. Every worker edits a private git worktree, its result is
 checked by a command and reviewed by an agent from a different vendor, and only then is it merged
 into your branch. You watch every command, edit and message live, and anything that needs you waits
 in one inbox: in the terminal, the browser or on your phone.
 
-Baton runs the agents you already have, with your own logins and keys. It is free, MIT-licensed,
+Baton runs the agents you already have, with your own logins and keys. It is free, open source under the [MIT License](LICENSE),
 has no server, and sends nothing anywhere except the calls your agents already make.
 
 ## Install
@@ -49,7 +54,7 @@ curl -fsSL https://raw.githubusercontent.com/k6w/baton/main/install.sh | sh    #
 ```
 
 ```powershell
-irm https://k6w.github.io/baton/install.ps1 | iex                             # Windows (PowerShell)
+irm https://baton.drwn.net/install.ps1 | iex                             # Windows (PowerShell)
 ```
 
 ```sh
@@ -60,7 +65,7 @@ npm install -g batonsh            # npm (Node 18 or newer, any OS)
 The installers download one binary for your system, check its SHA-256 against the release and put it
 on your PATH (`~/.local/bin`, or `%LOCALAPPDATA%\baton\bin`). `baton update` keeps it current. On
 Windows you also need [Git for Windows](https://git-scm.com/download/win); WSL works with the Linux
-installer.
+installer. They also ask whether to install [voice dictation](docs/dictation.md) (681 MB, optional; `BATON_DICTATION=no` skips it).
 
 <details>
 <summary>From source</summary>
@@ -81,6 +86,12 @@ baton demo          # a simulated team: learn the screen without spending tokens
 cd my-project
 baton               # first run: finds your agents and test command, writes .baton/config.toml
 ```
+
+<p align="center">
+  <img src="docs/assets/demo.gif" alt="A baton demo run: the task goes to a lead, four workers from different vendors start, one asks a multiple-choice question that is answered in the inbox, and their changes are reviewed and merged" width="100%">
+</p>
+
+<p align="center"><sub><code>baton demo</code>: the real app with simulated agents.</sub></p>
 
 Then type what you want and press <kbd>Enter</kbd>:
 
@@ -107,13 +118,9 @@ Full list: [changelog](CHANGELOG.md).
 
 ## How a run works
 
-```
-   you ──► lead ──► claude-1 ─┐
-          (plans)   codex-1  ─┼─ each in its own git worktree, messaging each other on the bus
-                    gemini-1 ─┘
-                       │
-        acceptance check ─► review by another vendor ─► your checks ─► merged into your branch
-```
+<p align="center">
+  <img src="docs/assets/media/run.png" alt="How a run works: you ask for something; the lead plans it and splits it between Claude Code, Codex and Gemini, each in its own copy of the project; their work passes the task's check, a review by another AI and your own checks, then is merged into your branch" width="100%">
+</p>
 
 1. **The lead plans.** One of your agents reads the request, writes a plan (<kbd>ctrl</kbd>+<kbd>g</kbd>,
    editable) and starts workers with a role, a model size and a "done when" command. It delegates only
@@ -235,8 +242,8 @@ Each feature has its own switch: `baton features notes on`, or `/settings` → T
 
 <table>
 <tr>
-<td width="66%"><img src="docs/assets/media/web-desktop.png" alt="The web view in a desktop browser: the inbox with claude-1's question card, options to pick and a send button"></td>
-<td width="34%"><img src="docs/assets/media/web-phone.png" alt="The web view on a phone: a working agent's conversation, with a message typed and the steer or queue delivery toggle"></td>
+<td width="66%"><img src="docs/assets/media/web-desktop.png" alt="The web view in a desktop browser: the inbox with claude-1's question card, options to pick, and an approval below it"></td>
+<td width="34%"><img src="docs/assets/media/web-phone.png" alt="The web view on a phone: a working agent's conversation, with a message typed and the button that queues it"></td>
 </tr>
 </table>
 
@@ -250,6 +257,7 @@ Each feature has its own switch: `baton features notes on`, or `/settings` → T
 ## GitHub Action
 
 Comment `/baton <task>` on any issue or pull request and AI agents fix it, open a PR, and reply.
+It is on the [GitHub Marketplace](https://github.com/marketplace/actions/baton-ai-agents).
 
 **1. Add the workflow** (`.github/workflows/baton.yml`):
 
@@ -330,7 +338,7 @@ about 50 themes (<kbd>ctrl</kbd>+<kbd>t</kbd>) and five layouts (<kbd>ctrl</kbd>
 | | [Phone & web](docs/remote.md) · [Teams & GitHub](docs/integrations.md) | [Themes & styles](docs/themes.md) |
 | | [The Baton agent](docs/native-agent.md) · [A2A](docs/a2a.md) | [SDK & protocol](docs/sdk.md) · [Changelog](CHANGELOG.md) |
 
-Everything is also on the website: [k6w.github.io/baton](https://k6w.github.io/baton/).
+Everything is also on the website: [baton.drwn.net](https://baton.drwn.net/).
 
 ## Contributing
 
@@ -358,5 +366,4 @@ builds, signs and publishes everything.
 
 ## License
 
-MIT. Agent logos come from [LobeHub Icons](https://github.com/lobehub/lobe-icons) (MIT); they are
-trademarks of their owners and only identify which agent is running.
+Baton is open source under the [MIT License](LICENSE).

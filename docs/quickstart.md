@@ -11,12 +11,13 @@ curl -fsSL https://raw.githubusercontent.com/k6w/baton/main/install.sh | sh
 On Windows, in PowerShell:
 
 ```powershell
-irm https://k6w.github.io/baton/install.ps1 | iex
+irm https://baton.drwn.net/install.ps1 | iex
 ```
 
 Or `npm i -g batonsh`, or `brew install k6w/tap/baton`. The installer verifies the
-download's checksum and puts a single `baton` binary in `~/.local/bin`. Nothing else is
-installed or changed. `baton update` keeps it current.
+download's checksum and puts a single `baton` binary in `~/.local/bin`. It then asks whether
+to install [voice dictation](dictation.md#installing-it-or-not) too; nothing else is installed or
+changed. `baton update` keeps it current.
 
 ## 2. Have at least one agent signed in
 
